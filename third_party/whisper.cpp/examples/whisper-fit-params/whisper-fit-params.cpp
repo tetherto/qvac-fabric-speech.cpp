@@ -238,9 +238,7 @@ int main(int argc, char ** argv) {
         printf("  kv cache: %14" PRIu64 " vs %14" PRIu64 "%s\n", pr1.device.kv_bytes, actual.kv_bytes,
                pr1.device.kv_bytes == actual.kv_bytes ? "" : "  MISMATCH");
         printf("  compute:  %14" PRIu64 " vs %14" PRIu64 "%s\n", pr1.device.compute_bytes, actual.compute_bytes,
-               actual_uses_coreml && pr1.device.compute_bytes != actual.compute_bytes
-                   ? "  (expected: Core ML skips the ggml encoder scheduler)"
-                   : pr1.device.compute_bytes == actual.compute_bytes ? "" : "  MISMATCH");
+               whisper_fit_util::compute_diagnostic(pr1.device.compute_bytes, actual.compute_bytes, actual_uses_coreml));
         printf("  vad:      %14" PRIu64 " vs %14" PRIu64 "%s\n", pr1.device.vad_bytes, actual.vad_bytes,
                pr1.device.vad_bytes == actual.vad_bytes ? "" : "  MISMATCH");
         printf("  host ovf: %14" PRIu64 " vs %14" PRIu64 "%s\n", pr1.device.host_overflow_bytes, actual.host_overflow_bytes,

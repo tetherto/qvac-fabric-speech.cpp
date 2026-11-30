@@ -10,6 +10,9 @@
 #include "parakeet/moss_transcribe_fit.h"
 #include "transcribe_fixtures.h"
 #include "gguf.h"
+#ifdef PARAKEET_USE_COREML
+#include "coreml/parakeet-encoder.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -265,6 +268,36 @@ void test_fit_sidecar_route() {
               routed.host_bytes >= plain.host_bytes + routed.coreml.bytes &&
               routed.ggml_required_bytes > 0 && routed.coreml.fits == routed.fits,
           "fit charges the Core ML encoder alongside ggml");
+#ifdef PARAKEET_USE_COREML
+    const auto metadata_path = std::filesystem::path(sidecar) / "metadata.json";
+    {
+        std::FILE * metadata_file = std::fopen(metadata_path.string().c_str(), "wb");
+        check(metadata_file != nullptr, "create oversized Core ML metadata fixture");
+        if (metadata_file != nullptr) {
+            const std::string schema =
+                R"({"inputSchema":[{"shape":"[1,2]","dataType":"Float32"}],"outputSchema":[{"shape":"[1,2]","dataType":"Float32"}]})";
+            check(std::fwrite(schema.data(), 1, schema.size(), metadata_file) == schema.size(),
+                  "write Core ML metadata schema");
+            const std::string chunk(1024, ' ');
+            size_t written = 0;
+            for (int i = 0; i < 1025; ++i) written += std::fwrite(chunk.data(), 1, chunk.size(), metadata_file);
+            check(written == 1025 * chunk.size(), "write oversized Core ML metadata padding");
+            std::fclose(metadata_file);
+        }
+    }
+    check(parakeet_coreml_declared_io_bytes(sidecar.c_str()) == 0,
+          "oversized Core ML metadata is not parsed");
+    const auto bounded = parakeet::moss::fit_params(options, {}, 0.02, 0);
+    check(bounded.coreml.bytes == routed.coreml.bytes,
+          "oversized metadata falls back to configuration-derived Core ML I/O");
+    std::filesystem::remove(metadata_path);
+#endif
+    auto tight = routed;
+    tight.device_free_bytes = routed.ggml_required_bytes + routed.coreml.bytes / 2;
+    finish_coreml_fit(tight, plain.host_bytes, 0);
+    check(tight.ggml_only_fits && !tight.coreml.fits && !tight.fits &&
+              tight.status == parakeet::FitStatus::Failure,
+          "Core ML charge changes the fit verdict at an intermediate capacity");
     parakeet::FitResult separate_pool;
     separate_pool.device_shares_host_memory = false;
     check(!charge_coreml_encoder(separate_pool, routed.coreml.bytes) &&

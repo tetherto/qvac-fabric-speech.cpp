@@ -227,6 +227,16 @@ void detail::finish_transcribe_fit(FitResult &result, uint64_t margin) {
   result.report = report.str();
 }
 
+void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin) {
+    detail::finish_transcribe_fit(result, margin);
+    if (result.coreml.bytes == 0) return;
+    result.ggml_required_bytes = sat_add(result.device.total_bytes, margin);
+    result.ggml_required_bytes = sat_add(result.ggml_required_bytes, ggml_host_bytes);
+    result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
+        result.ggml_required_bytes <= result.device_free_bytes;
+    result.coreml.fits = result.fits;
+}
+
 FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest & request,
                      double audio_seconds, uint64_t margin_bytes) {
     FitResult result;
@@ -262,14 +272,7 @@ FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest 
             if (!detail::charge_coreml_encoder(result, bytes)) return result;
 #endif
         }
-        detail::finish_transcribe_fit(result, margin_bytes);
-        if (result.coreml.bytes > 0) {
-            result.ggml_required_bytes = sat_add(result.device.total_bytes, margin_bytes);
-            result.ggml_required_bytes = sat_add(result.ggml_required_bytes, ggml_host_bytes);
-            result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
-                result.ggml_required_bytes <= result.device_free_bytes;
-            result.coreml.fits = result.fits;
-        }
+        detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes);
     } catch (const std::exception & error) {
         const std::string message = error.what();
         result.reason = message.find("no compute backend") != std::string::npos ? "no-backend-device"

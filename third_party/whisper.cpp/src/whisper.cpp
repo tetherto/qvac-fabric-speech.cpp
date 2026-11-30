@@ -10363,11 +10363,9 @@ uint64_t whisper_fit_coreml_encoder_bytes(const std::string & path, const whispe
     std::fclose(weight_file);
     const uint64_t weight_bytes = (uint64_t) weight_stat.st_size;
     uint64_t encoder_parameters = 0;
-    for (const auto & ctx : model.ctxs) {
-        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
-            if (std::strncmp(ggml_get_name(tensor), "encoder.", 8) == 0) {
-                encoder_parameters = whisper_fit_sat_add(encoder_parameters, (uint64_t) ggml_nelements(tensor));
-            }
+    for (const auto & entry : model.tensors) {
+        if (entry.first.compare(0, 8, "encoder.") == 0) {
+            encoder_parameters = whisper_fit_sat_add(encoder_parameters, (uint64_t) ggml_nelements(entry.second));
         }
     }
     const auto & hp = model.hparams;
