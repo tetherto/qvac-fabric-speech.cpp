@@ -230,7 +230,8 @@ A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory 
 966 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
 runner, where `all` runs on the GPU, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
-A generated Supertonic vocoder is projected the same way: 125 MiB under `all`, measured on an M2 and on the M4 Max
+A generated Supertonic vocoder is projected the same way: 125 MiB under `all` (129 MiB for the requantised
+`pw2d` template), measured on an M2 and on the M4 Max
 CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
 
 Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
