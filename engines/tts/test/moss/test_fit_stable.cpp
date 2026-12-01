@@ -148,7 +148,7 @@ struct Charges {
     uint64_t prepare, load, resident, envelope;
 };
 constexpr Charges TOKENIZER_CHARGES{131072000, 1011875840, 1005640256, 1005640256ULL + 1011875840};
-constexpr Charges VAE_CHARGES{542113792, 1324351488, 1369792256, 1369792256ULL + 1324351488};
+constexpr Charges VAE_CHARGES{542113792, 1324351488, 1372937984, 1372937984ULL + 1324351488};
 
 Charges expected_charges(GeneratedStage stage) {
     return stage == GeneratedStage::speech_tokenizer ? TOKENIZER_CHARGES : VAE_CHARGES;
