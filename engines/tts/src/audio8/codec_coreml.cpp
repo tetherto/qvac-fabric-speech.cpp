@@ -412,6 +412,10 @@ bool codec_needs_budget_projection(const std::string & path,
                    .plan.route == pcm::Route::generate;
 }
 
+bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options) {
+    return plan_codec(path, resolve(options), *pcm::Manager::instance()).plan.route == pcm::Route::prebuilt;
+}
+
 FitCoreml fit_codec_coreml(const std::string & path,
                            const CoremlOptions & options, uint64_t ggml_bytes,
                            uint64_t free_bytes, int frames,
@@ -471,6 +475,10 @@ std::string codec_coreml::prewarm(CoremlOptions::Prewarm, bool,
     return "{}";
 }
 bool codec_coreml::wait(int64_t, const std::atomic<uint64_t> *) const {
+    return false;
+}
+
+bool codec_plans_prebuilt(const std::string &, const CoremlOptions &) {
     return false;
 }
 

@@ -115,6 +115,14 @@ FitResult fit_params(const FitOptions & opts) {
     }
     r.coreml.route = vocoder_route.route;
 
+    // A prebuilt vocoder sidecar and the encoder and vector-estimator sidecars
+    // have no priced resident memory.
+    if (vocoder_route.route == "prebuilt" || m.model.encoder_on_coreml || m.model.vector_on_coreml) {
+        r.reason = "coreml-memory-estimate-unavailable";
+        r.report = "Core ML model memory cannot be projected by the ggml fit estimator.\n";
+        return r;
+    }
+
     ggml_backend_t backend = m.model.backend;
     ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
     if (!dev) {

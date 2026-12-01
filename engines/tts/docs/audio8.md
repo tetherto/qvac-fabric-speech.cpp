@@ -753,7 +753,9 @@ instance. If a prebuilt disappears during construction and generation has no
 fit projection, the new route reports `unsupported(unprojected_budget)`.
 Pass the assessed budget in `EngineOptions::coreml.memory_budget_bytes`
 and carry over its prompt token count, reference duration and margin through
-the engine's fit fields. Prebuilt sidecars keep the existing ggml fit estimate.
+the engine's fit fields. With a prebuilt sidecar the route would use, fit returns
+`Error` with `coreml-memory-estimate-unavailable`: it does not price that
+sidecar's resident memory.
 Cold ANE loads use a separate runtime compiler reserve. For a prebuilt
 bundle whose weight size is unavailable the runtime reserves 512 MiB.
 
