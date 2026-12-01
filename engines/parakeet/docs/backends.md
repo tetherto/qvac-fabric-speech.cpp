@@ -945,11 +945,11 @@ passes on the same host:
 
 | Host | Runs | Peak increment | Largest prepare | Largest load and warm | Largest resident step | Steady growth | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| M2, macOS 27.2.1 | 18 | 64.7-138.0 MiB | 64.8-86.1 MiB | 12.7-96.7 MiB | 6.6-108.8 MiB | 30.6-138.0 MiB | 280.0-557.1 MiB |
+| M2, macOS 27.2.1 | 20 | 64.7-138.0 MiB | 64.8-86.1 MiB | 12.7-99.7 MiB | 6.6-108.8 MiB | 30.6-138.0 MiB | 280.0-557.1 MiB |
 | M4 Max, macOS 26.7.2 | 18 | 63.0-116.2 MiB | 63.6-88.3 MiB | 14.9-26.7 MiB | 5.9-33.1 MiB | 32.4-65.5 MiB | 279.9-628.2 MiB |
 
 The ranges are over runs, each run's largest value. Steady growth comes from
-the runs that recorded the settled footprint (14 on the M2, 10 on the M4 Max).
+the runs that recorded the settled footprint (16 on the M2, 10 on the M4 Max).
 The earlier runs recorded the footprint when each load started, which gives
 the resident steps of the first two capacities, and the compiler's growth is
 taken from its smallest size during their prepares, which all come before the
@@ -961,7 +961,7 @@ on both hosts, rounded up to 1 MiB (`memory.measured` in `template.json`):
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
 | prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 88.3 MiB (M4 Max) | 111 MiB |
-| `load_peak_bytes.cpu_and_ane` | 96.7 MiB (M2) | 121 MiB |
+| `load_peak_bytes.cpu_and_ane` | 99.7 MiB (M2) | 125 MiB |
 | resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.8 MiB (M2) | 137 MiB |
 | `ane_compile_reserve_bytes` | 628.2 MiB (M4 Max) | 786 MiB |
 
@@ -970,12 +970,12 @@ capacity they are for, so every template records the same values. On
 `cpu_and_ane` the resident part holds no copy of the fp16 weights: the Neural
 Engine keeps them outside the process, so a loaded capacity costs the process
 tens of MiB, not its 191 MiB `weight.bin`. On the M4 Max a load's increment
-is released when the capacity is ready. On the M2, in 7 of 18 runs one load
-grew the footprint by 59-97 MiB a few seconds in, and most of that stayed.
+is released when the capacity is ready. On the M2, in 8 of 20 runs one load
+grew the footprint by 59-100 MiB a few seconds in, and most of that stayed.
 Because the next load starts as soon as a capacity is ready, a step also takes
 in the start of the next load, so the largest step (108.8 MiB) is an upper
 bound for one capacity; the steady growth of all three stayed within
-138.0 MiB. For `prewarm = all`, fit charges 3 x 137 + 121 = 532 MiB, against
+138.0 MiB. For `prewarm = all`, fit charges 3 x 137 + 125 = 536 MiB, against
 a largest measured peak increment of 138.0 MiB. The compiler is checked on its
 growth because a shared runner's `ANECompilerService` holds whatever earlier jobs
 left it (11-514 MiB before the loads on the M4 Max); its largest growth
@@ -1000,16 +1000,16 @@ ggml-only run of the same passes:
 
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
-| M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
+| M2, macOS 27.2.1 | 24 | 62.5-108.9 MiB | 72.8-92.8 MiB | 36.5-92.2 MiB | 0.0-108.9 MiB | 194.1-674.2 MiB |
 | M4 Max, macOS 26.7.2 | 16 | 55.8-73.3 MiB | 80.9-98.1 MiB | 35.8-51.2 MiB | 39.2-61.7 MiB | 120.0-460.4 MiB |
 
-Each constant is 1.25 times the largest value over the 38 runs, rounded up
+Each constant is 1.25 times the largest value over the 40 runs, rounded up
 to 1 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
 | prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 98.1 MiB (M4 Max) | 123 MiB |
-| `load_peak_bytes.cpu_and_ane` | 90.3 MiB (M2) | 113 MiB |
+| `load_peak_bytes.cpu_and_ane` | 92.2 MiB (M2) | 116 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
 | `ane_compile_reserve_bytes` | 674.2 MiB (M2) | 843 MiB |
 
@@ -1020,8 +1020,8 @@ checker and its safety margin are unchanged.
 
 Fit charges the capacity 137 + 123 = 260 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, the M2 sometimes keeps most of
-a load resident: in 3 of 22 runs the load grew the footprint by 83-90 MiB and
-the step to the settled footprint was 104-109 MiB; the M4 Max never did. The
+a load resident: in 5 of 24 runs the load grew the footprint by 83-92 MiB and
+the step to the settled footprint was 98-109 MiB; the M4 Max never did. The
 schedule checker accepts only runs from the current tool, which report no
 sampler errors, a compile segment, an `ANECompilerService` sample during the
 load and the passes that overlapped the background work. Runs recorded before
