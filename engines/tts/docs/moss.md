@@ -1396,8 +1396,9 @@ the ggml estimate fits but the Core ML-inclusive one does not reports
 `coreml.disabled_reason = "memory"` and keeps the ggml verdict; the engine
 then resolves `use = off` for the VAE (strict included), checking the
 envelope against the ggml estimate of the longest request the model accepts.
-A prebuilt VAE bundle keeps today's fit. SpeechEngine has no fit estimate, so
-a memory budget keeps its tokenizer on ggml.
+A prebuilt DiT or VAE bundle beside the GGUF makes fit return `Error` with
+`coreml-memory-estimate-unavailable`: its memory is not priced. SpeechEngine
+has no fit estimate, so a memory budget keeps its tokenizer on ggml.
 
 **Memory envelope.** Each charge covers 1.25 times the largest observed
 phase of the overlapped schedule, rounded up to 1 MiB. The schedule runs
@@ -1407,12 +1408,12 @@ of the prepare and load charges, with no additional margin.
 
 | Template | Prepare | Load and warm-up | Resident | Envelope |
 |---|---:|---:|---:|---:|
-| `moss-speech-tokenizer-30s` | 117 MiB (93.3) | 965 MiB (771.6) | 953 MiB (762.4) | 1,918 MiB |
+| `moss-speech-tokenizer-30s` | 125 MiB (99.9) | 965 MiB (771.6) | 953 MiB (762.4) | 1,918 MiB |
 | `moss-sfx-vae-w320` | 517 MiB (413.0) | 1,260 MiB (1007.7) | 1,306 MiB (1044.5) | 2,566 MiB |
 
 Parentheses show the largest measurement in MiB across twelve Apple M2 runs
 (macOS 27.2.1) and Apple M4 Max CI runs (macOS 26.7.2) in `cpu_and_gpu`.
-The M4 Max results include twelve runs for each template.
+The M4 Max results include twenty-four runs for each template.
 The largest whole-run increases above the warm ggml footprint were 861 MiB
 for the tokenizer and 1,235 MiB for the VAE. Both resident charges include
 fp16 weights, twice the function I/O, and workspace to cover the observed
