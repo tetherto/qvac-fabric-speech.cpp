@@ -23,6 +23,10 @@
 //               (and, when cloning, the encoder's convolution block and
 //               full-reference analysis graphs)
 //
+// A prebuilt Core ML codec decoder sidecar that the route would use returns
+// Error with reason "coreml-memory-estimate-unavailable" until its resident
+// memory is priced. A generated decoder is charged its template envelope
+// (FitResult::coreml).
 // See tts-cpp/fit.h for the status contract and result layout.
 
 #include "tts-cpp/coreml_options.h"

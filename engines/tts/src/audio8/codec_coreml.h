@@ -73,6 +73,10 @@ bool codec_needs_budget_projection(const std::string & path,
 uint64_t prebuilt_codec_ane_reserve(const std::string & path);
 #endif
 
+// True when the route plans the adjacent prebuilt sidecar, whose resident
+// memory fit does not price. Always false without Core ML.
+bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options);
+
 // Fit plans only from a template match and adjacent sidecar presence. No
 // model load, generation, cache or hint lookup takes place here.
 FitCoreml fit_codec_coreml(const std::string & path,
