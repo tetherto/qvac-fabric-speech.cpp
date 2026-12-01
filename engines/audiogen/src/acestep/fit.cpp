@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -201,6 +202,16 @@ static FitResult fit_params_unguarded(const FitOptions & opts) {
     if (coreml_generate) {
         r.coreml.bytes     = vae_route.envelope_bytes;
         r.coreml.validated = vae_route.validated;
+    }
+    // A prebuilt decoder's resident memory is not priced.
+    if (vae_route.route == "prebuilt" &&
+        std::filesystem::is_regular_file(paths.text_enc_model_path) &&
+        std::filesystem::is_regular_file(paths.lm_model_path) &&
+        std::filesystem::is_regular_file(paths.dit_model_path) &&
+        std::filesystem::is_regular_file(paths.vae_model_path)) {
+        r.reason = "coreml-memory-estimate-unavailable";
+        r.report = "Core ML VAE memory cannot be projected by the ggml fit estimator.\n";
+        return r;
     }
 
     // ── Backends: same resolution + placement as Engine::create ────────────

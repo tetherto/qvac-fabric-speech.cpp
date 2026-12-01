@@ -48,7 +48,8 @@
 //   - With coreml.memory_budget_bytes, a budget only the ggml projection fits
 //     resolves use = off instead (memory-degrade: coreml.disabled_reason
 //     "memory", the ggml verdict).
-//   - A prebuilt sidecar keeps today's projection (it is not charged).
+//   - A prebuilt sidecar returns Error with reason
+//     "coreml-memory-estimate-unavailable" until it can be priced.
 
 #include "audiogen-cpp/coreml_options.h"
 #include "audiogen-cpp/export.h"
