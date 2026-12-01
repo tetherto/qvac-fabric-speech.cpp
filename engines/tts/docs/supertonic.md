@@ -387,20 +387,21 @@ load 0.9-1.0 s, warm-up 5 ms).
 the sidecar is generated, compiled, loaded and warmed in the background) on
 every validated host, rounded up to 1 MiB, with no further envelope margin.
 Hosts: an M2 (macOS 27.2.1, 14 runs) and the M4 Max CI runner (macOS 26.7.2,
-36 runs). Both templates compile the same program with the same weights, so
+48 runs). Both templates compile the same program with the same weights, so
 the load, resident and compiler-reserve charges are taken over both
 templates' runs; the prepare is each template's own.
 
 | Largest measured (MiB) | M2 | M4 Max | charged |
 |---|---:|---:|---:|
 | prepare, `supertonic-vocoder-w64` | 23.3 | 27.0 | 34 |
-| prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 42.2 | 53 |
+| prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 52.5 | 66 |
 | load and warm-up | 6.1 | 49.4 | 62 |
 | steady state from the load start | 6.5 | 49.8 | 63 (resident) |
 | `ANECompilerService` while loading (absolute) | 297.9 | 659.1 | 824 (reserve) |
 
-Envelope fit charges: 125 MiB for either template (resident 63 + the larger
-of prepare and load, 62). The requantised template's prepare is larger
+Envelope fit charges: 125 MiB for `supertonic-vocoder-w64` (resident 63 +
+its load, 62) and 129 MiB for `supertonic-vocoder-pw2d-w64` (resident 63 +
+its prepare, 66). The requantised template's prepare is larger
 because generation dequantises the q8_0 pointwise weights. On the M2 the
 Neural Engine keeps the weights outside the process, so load and steady state
 stay under 7 MiB; nine of the 30 M4 Max runs held a weight-sized copy in the

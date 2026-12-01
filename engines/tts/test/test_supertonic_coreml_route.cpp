@@ -155,7 +155,7 @@ constexpr uint64_t VOCODER_RESIDENT = 63 * MIB;  // 1.25 x 49.8 MiB of steady st
 constexpr uint64_t VOCODER_ANE_RESERVE = 824 * MIB;
 const std::map<std::string, uint64_t> TEMPLATE_PREPARE = {
     {SUPERTONIC_VOCODER_TEMPLATE_W64, 34 * MIB},       // 1.25 x 27.0 MiB (an M4 Max run)
-    {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 53 * MIB},  // 1.25 x 42.2 MiB (dequantising the pointwise weights)
+    {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 66 * MIB},  // 1.25 x 52.5 MiB (dequantising the pointwise weights, an M4 Max CI run)
 };
 
 void template_charges(const supertonic_vocoder_route & r) {
