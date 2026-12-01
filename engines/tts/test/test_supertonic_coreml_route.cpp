@@ -148,8 +148,8 @@ constexpr uint64_t MIB = 1ull << 20;
 constexpr uint64_t VOCODER_WEIGHTS = 50670336;                  // weight.bin
 constexpr uint64_t VOCODER_IO = 2 * (2 * (144 * 64 + 196608));  // latent and wav (fp16), twice
 constexpr uint64_t GENERATION_PEAK = 18 * MIB;                  // generation_peak_bytes
-constexpr uint64_t VOCODER_LOAD = 62 * MIB;      // 1.25 x 49.4 MiB (an M4 Max run with the weights in the process)
-constexpr uint64_t VOCODER_RESIDENT = 63 * MIB;  // 1.25 x 49.8 MiB of steady state, the same run
+constexpr uint64_t VOCODER_LOAD = 65 * MIB;      // 1.25 x 51.5 MiB (an M4 Max CI run with the weights in the process)
+constexpr uint64_t VOCODER_RESIDENT = 66 * MIB;  // 1.25 x 52.0 MiB of steady state, the same run
 // 1.25 x 659.1 MiB, ANECompilerService's largest absolute size while loading
 // on any validated host (the M4 Max)
 constexpr uint64_t VOCODER_ANE_RESERVE = 824 * MIB;
