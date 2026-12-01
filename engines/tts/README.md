@@ -213,7 +213,7 @@ A generated Supertonic vocoder is projected the same way: 125 MiB under `all`, m
 CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
 
 Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
-1135 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runner); see
+1137 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runner); see
 [Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
