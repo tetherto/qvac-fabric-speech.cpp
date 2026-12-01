@@ -147,7 +147,7 @@ int write_hints(const fs::path & cache, const std::string & units, bool stale) {
 struct Charges {
     uint64_t prepare, load, resident, envelope;
 };
-constexpr Charges TOKENIZER_CHARGES{122683392, 1011875840, 999348800, 999348800ULL + 1011875840};
+constexpr Charges TOKENIZER_CHARGES{131072000, 1011875840, 999348800, 999348800ULL + 1011875840};
 constexpr Charges VAE_CHARGES{542113792, 1321205760, 1369792256, 1369792256ULL + 1321205760};
 
 Charges expected_charges(GeneratedStage stage) {
