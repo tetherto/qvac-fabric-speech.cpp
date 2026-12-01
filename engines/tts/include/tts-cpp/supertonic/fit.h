@@ -56,14 +56,16 @@
 //
 // Core ML (FitResult::coreml): the vocoder's route, from `coreml` and the
 // SUPERTONIC_COREML_* environment, decided without reading the cache.
-//   - A prebuilt sidecar next to the GGUF keeps today's verdict: its resident
-//     model and prediction buffers are not projected.
 //   - A generated sidecar (coreml.cache_dir set, template match, macOS 15, a
 //     device class the template does not prefer ggml on) adds the template's
 //     Core ML envelope to the projection; the verdict is the Core
 //     ML-inclusive one. With coreml.memory_budget_bytes, a budget only the
 //     ggml projection fits resolves use = off instead (memory-degrade:
 //     coreml.disabled_reason "memory", the ggml verdict).
+//   - A prebuilt vocoder sidecar next to the GGUF, and an active Core ML
+//     encoder or vector-estimator sidecar, return Error with reason
+//     "coreml-memory-estimate-unavailable" until their resident memory is
+//     priced.
 //
 // See tts-cpp/fit.h for the status contract and result layout.
 
