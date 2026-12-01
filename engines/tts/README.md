@@ -227,7 +227,7 @@ Pocket TTS, prebuilt CosyVoice3 or prebuilt Parler-TTS sidecars present, `fit_pa
 Generated CosyVoice3 stages are projected: fit adds their templates' Core ML
 envelope (see the CosyVoice3 guide).
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
-966 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
+969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
 runner, where `all` runs on the GPU, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
 A generated Supertonic vocoder is projected the same way: 125 MiB under `all` (129 MiB for the requantised
