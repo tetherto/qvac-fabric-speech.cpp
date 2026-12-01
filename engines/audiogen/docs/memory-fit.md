@@ -95,7 +95,8 @@ same budget and `coreml.memory_degrade = true` decodes on ggml. The budget
 caps both verdicts (`coreml.ggml_only_fits` and `coreml.fits`) before either
 is decided, so a budget neither projection fits does not fit and does not
 degrade. Without a generated route `coreml.ggml_only_fits` is today's
-verdict. A prebuilt sidecar keeps today's projection: it is not charged.
+verdict. With a prebuilt sidecar, fit returns `Error` with reason
+`coreml-memory-estimate-unavailable`: its memory is not priced yet.
 `ANECompilerService`'s memory for a cold Neural Engine compile is not part of
 the projection: it is a separate system process, and the runtime admits a cold
 load only while enough memory is free (`ane_compile_reserve_bytes`).

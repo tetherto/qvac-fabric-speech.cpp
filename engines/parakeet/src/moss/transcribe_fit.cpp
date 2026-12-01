@@ -1,6 +1,7 @@
 #include "moss/transcribe_fit.h"
 #include "fit_util.h"
 #include "moss/transcribe_audio.h"
+#include "moss/transcribe_coreml.h"
 #include "moss/transcribe_networks.h"
 #include "moss/transcribe_request.h"
 #include "parakeet/moss_transcribe_fit.h"

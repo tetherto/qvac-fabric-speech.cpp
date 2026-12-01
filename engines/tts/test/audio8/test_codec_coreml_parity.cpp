@@ -679,15 +679,21 @@ void check_short_context_prebuilt(const std::string & gguf,
     auto opts = engine_options(lm, gguf);
     auto fit = fit_options(lm, gguf, opts.coreml);
     fit.max_frames = opts.max_frames;
+    // Fit does not price a prebuilt sidecar's memory, so it refuses.
+    const auto priced = fit_params(fit);
+    expect(priced.status == tts_cpp::FitStatus::Error &&
+               priced.reason == "coreml-memory-estimate-unavailable",
+           "fit projected the prebuilt route: " + priced.reason);
+    // Without Core ML the short context still sizes the prompt.
+    fit.coreml.use = CoremlOptions::Use::off;
     const auto too_long = fit_params(fit);
     expect(too_long.status == tts_cpp::FitStatus::Error &&
                too_long.reason == "workload-too-large",
            "the default fit prompt fit the short context fixture");
     fit.prompt_tokens = 125;
     const auto sized = fit_params(fit);
-    expect(sized.fits && sized.coreml.route == "prebuilt" &&
-               sized.coreml.bytes == 0,
-           "the prebuilt route changed its static fit");
+    expect(sized.fits && sized.coreml.bytes == 0,
+           "the short context did not fit the sized prompt: " + sized.reason);
     opts.coreml.memory_budget_bytes = 1LL << 30;
     const auto result = Engine(opts).synthesize("ab");
     expect(result.frames > 0 && !result.pcm.empty() &&
