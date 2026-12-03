@@ -929,6 +929,8 @@ GITHUB_STEP_SUMMARY= python3 -B "$HERE/summarize.py" --results-dir "$TMP/summary
 grep -Fq '| Peak RSS MiB | Peak physical footprint MiB |' "$OUT/memory-summary.md" &&
 grep -F '| nat-ok |' "$OUT/memory-summary.md" | grep -Fq '| 64 | 52 |' &&
 grep -F '| legacy |' "$OUT/memory-summary.md" | grep -Fq '| 64 | — |' || fail "desktop memory summary columns"
+grep -Fq 'both metrics include model loading, warmups, and timed iterations in each native process' "$OUT/memory-summary.md" &&
+grep -Fq 'excluding the separate warmup processes' "$OUT/memory-summary.md" || fail "desktop memory measurement windows"
 ok "desktop summary displays physical footprint for current and historical results"
 
 metal_spec="$TMP/metal-spec.json"
@@ -1451,6 +1453,16 @@ plan_matrix "$TMP/plan-metal-asr.out" | jq -e --slurpfile weekly "$HERE/desktop-
     end
   )' > /dev/null || fail "unexpected Metal ASR benchmark cells: $(plan_matrix "$TMP/plan-metal-asr.out")"
 ok "plan: Metal ASR memory selects the fixed macOS matrix and small Whisper"
+
+bench_policy="$(awk '
+  /^  bench:$/ { bench = 1; next }
+  bench && /^    steps:$/ { exit }
+  bench && /^(      fail-fast:|    continue-on-error:)/ { print }
+' "$DESKTOP_WORKFLOW")"
+grep -Fxq '      fail-fast: false' <<< "$bench_policy" &&
+grep -Fxq '    continue-on-error: ${{ !inputs.metal_asr_memory }}' <<< "$bench_policy" \
+  || fail "Metal ASR failures must fail the workflow while sibling cells finish"
+ok "Metal ASR requires every bench job to pass and preserves sibling diagnostics"
 
 run_plan "$TMP/plan-optin.out" IN_FAMILIES="moss-tts,moss-speech,parakeet-ctc" \
   || fail "plan rejected explicitly named opt-in families: $(cat "$TMP/plan-optin.out.log")"
