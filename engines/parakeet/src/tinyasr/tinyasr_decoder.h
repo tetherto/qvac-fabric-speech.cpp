@@ -71,6 +71,8 @@ private:
     int beam_size_ = 1;
     int max_symbols_per_step_ = 10;
     std::vector<int32_t> allowed_ids_;
+    std::vector<float> allowed_w_; // packed [allowed_ids_.size(), joiner_dim]
+    std::vector<float> allowed_b_; // packed [allowed_ids_.size()]
     HotwordTrie hotwords_;
     std::vector<Hypothesis> hyps_;
     int global_frame_ = 0;

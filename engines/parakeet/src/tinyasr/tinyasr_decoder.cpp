@@ -9,6 +9,10 @@
 #include <numeric>
 #include <unordered_map>
 
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+#include <arm_neon.h>
+#endif
+
 namespace parakeet::tinyasr::detail {
 namespace {
 
@@ -26,6 +30,72 @@ inline float dot_f32(const float * a, const float * b, int n) {
         s += a[i] * b[i];
     }
     return s;
+}
+
+// 4-row blocked GEMV y[r] = bias[r] + dot(W[r], x) over contiguous [rows, cols].
+// Sharing x loads across 4 rows keeps the inner loop compute-bound with explicit
+// NEON FMA on ARM64 (macOS/Linux/iOS/Android) and 4-way unrolling elsewhere.
+void matvec_bias_f32(const float * __restrict W, const float * __restrict bias,
+                     const float * __restrict x, float * __restrict y,
+                     size_t rows, int cols) {
+    size_t r = 0;
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    for (; r + 3 < rows; r += 4) {
+        const float * __restrict w0 = W + (r + 0) * (size_t) cols;
+        const float * __restrict w1 = W + (r + 1) * (size_t) cols;
+        const float * __restrict w2 = W + (r + 2) * (size_t) cols;
+        const float * __restrict w3 = W + (r + 3) * (size_t) cols;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        int k = 0;
+        for (; k + 3 < cols; k += 4) {
+            const float32x4_t xv = vld1q_f32(x + k);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), xv);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + k), xv);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + k), xv);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + k), xv);
+        }
+        float s0 = vaddvq_f32(a0);
+        float s1 = vaddvq_f32(a1);
+        float s2 = vaddvq_f32(a2);
+        float s3 = vaddvq_f32(a3);
+        for (; k < cols; ++k) {
+            const float xk = x[k];
+            s0 += w0[k] * xk;
+            s1 += w1[k] * xk;
+            s2 += w2[k] * xk;
+            s3 += w3[k] * xk;
+        }
+        y[r + 0] = bias[r + 0] + s0;
+        y[r + 1] = bias[r + 1] + s1;
+        y[r + 2] = bias[r + 2] + s2;
+        y[r + 3] = bias[r + 3] + s3;
+    }
+#else
+    for (; r + 3 < rows; r += 4) {
+        const float * __restrict w0 = W + (r + 0) * (size_t) cols;
+        const float * __restrict w1 = W + (r + 1) * (size_t) cols;
+        const float * __restrict w2 = W + (r + 2) * (size_t) cols;
+        const float * __restrict w3 = W + (r + 3) * (size_t) cols;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int k = 0; k < cols; ++k) {
+            const float xk = x[k];
+            a0 += w0[k] * xk;
+            a1 += w1[k] * xk;
+            a2 += w2[k] * xk;
+            a3 += w3[k] * xk;
+        }
+        y[r + 0] = bias[r + 0] + a0;
+        y[r + 1] = bias[r + 1] + a1;
+        y[r + 2] = bias[r + 2] + a2;
+        y[r + 3] = bias[r + 3] + a3;
+    }
+#endif
+    for (; r < rows; ++r) {
+        y[r] = bias[r] + dot_f32(W + r * (size_t) cols, x, cols);
+    }
 }
 
 inline float sigmoid_f32(float x) {
@@ -222,6 +292,17 @@ void TransducerDecoder::reset(int lang_id, int beam_size, int max_symbols_per_st
     beam_size_ = std::max(1, beam_size);
     max_symbols_per_step_ = std::max(1, max_symbols_per_step);
     allowed_ids_ = model_.allowed_token_ids(lang_id_);
+    const int J = model_.config().joiner_dim;
+    const auto & dj = model_.dj();
+    allowed_w_.resize(allowed_ids_.size() * (size_t) J);
+    allowed_b_.resize(allowed_ids_.size());
+    for (size_t i = 0; i < allowed_ids_.size(); ++i) {
+        const int32_t tid = allowed_ids_[i];
+        allowed_b_[i] = dj.join_out_b[(size_t) tid];
+        std::memcpy(allowed_w_.data() + i * (size_t) J,
+                    dj.join_out_w.data() + (size_t) tid * (size_t) J,
+                    (size_t) J * sizeof(float));
+    }
     hotwords_.build(model_.config(), allowed_ids_, hotwords, hotword_score);
     global_frame_ = 0;
 
@@ -420,10 +501,7 @@ void TransducerDecoder::project_encoder(const float * enc_out, int n_frames, std
     for (int t = 0; t < n_frames; ++t) {
         const float * x = enc_out + (size_t) t * (size_t) E;
         float * y = enc_proj.data() + (size_t) t * (size_t) J;
-        for (int j = 0; j < J; ++j) {
-            y[j] = dj.join_enc_b[(size_t) j] +
-                   dot_f32(dj.join_enc_w.data() + (size_t) j * (size_t) E, x, E);
-        }
+        matvec_bias_f32(dj.join_enc_w.data(), dj.join_enc_b.data(), x, y, (size_t) J, E);
     }
 }
 
@@ -460,19 +538,17 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                 h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
             }
 
-            // Argmax over allowed vocabulary IDs (plus optional hotword biasing),
-            // computing true log-softmax probability for emitted tokens.
+            // Compute logits over packed allowed vocabulary rows, then argmax with optional hotword bias.
+            matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
             int32_t best_id = cfg.blank_id;
             size_t best_idx = 0;
             float best_score = -std::numeric_limits<float>::infinity();
             float max_l = -std::numeric_limits<float>::infinity();
             const bool use_hw = !hotwords_.empty();
             for (size_t i = 0; i < n_allowed; ++i) {
-                const int32_t tid = allowed_ids_[i];
-                const float v = dj.join_out_b[(size_t) tid] +
-                                dot_f32(dj.join_out_w.data() + (size_t) tid * (size_t) J, h.data(), J);
-                logits[i] = v;
+                const float v = logits[i];
                 if (v > max_l) max_l = v;
+                const int32_t tid = allowed_ids_[i];
                 const float biased = (use_hw && tid != cfg.blank_id)
                                          ? (v + hotwords_.lookup_bonus(hyp.hw_state, tid))
                                          : v;
@@ -588,13 +664,10 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                 h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
             }
 
+            matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
             float max_l = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < n_allowed; ++i) {
-                const int32_t tid = allowed_ids_[i];
-                const float v = dj.join_out_b[(size_t) tid] +
-                                dot_f32(dj.join_out_w.data() + (size_t) tid * (size_t) J, h.data(), J);
-                logits[i] = v;
-                if (v > max_l) max_l = v;
+                if (logits[i] > max_l) max_l = logits[i];
             }
             double sum_exp = 0.0;
             for (size_t i = 0; i < n_allowed; ++i) {
@@ -653,6 +726,7 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                                   return sa > sb;
                               });
 
+            const bool blank_is_top = (k > 0 && allowed_ids_[top_idx[0]] == cfg.blank_id);
             for (size_t ci = 0; ci < k; ++ci) {
                 const size_t idx = top_idx[ci];
                 const int32_t tid = allowed_ids_[idx];
@@ -661,7 +735,10 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                 Hypothesis cand = hyp;
                 if (tid == cfg.blank_id) {
                     cand.log_prob += tok_lp + (tdt ? best_blank_lp : 0.0f);
-                    cand.skip_frames = tdt ? std::max(0, best_blank_step - 1) : 0;
+                    // Only let TDT blank skip multiple frames when blank is the argmax on this
+                    // frame; a runner-up blank must advance by 1 frame so it cannot jump over
+                    // active speech frames while paying only a single-frame log-prob penalty.
+                    cand.skip_frames = (tdt && blank_is_top) ? std::max(0, best_blank_step - 1) : 0;
                 } else {
                     float hw_delta = 0.0f;
                     if (use_hw) {
@@ -669,7 +746,7 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                     }
                     cand.log_prob += tok_lp + hw_delta + (tdt ? best_dur_lp : 0.0f);
                     advance_hypothesis(cand, tid, global_frame_ + t, tok_lp);
-                    cand.skip_frames = tdt ? std::max(0, best_dur_step - 1) : 0;
+                    cand.skip_frames = (tdt && ci == 0) ? std::max(0, best_dur_step - 1) : 0;
                 }
                 insert_or_merge(std::move(cand));
             }
