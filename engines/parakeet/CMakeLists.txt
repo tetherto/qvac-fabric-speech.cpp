@@ -42,6 +42,8 @@ set(PARAKEET_COREML_OBJC_SOURCES
     src/coreml/parakeet-encoder.mm
     src/coreml/parakeet-decoder.mm
     src/coreml/parakeet-diarizer.mm)
+set(PARAKEET_TINYASR_COREML_OBJC_SOURCES
+    src/tinyasr/tinyasr_coreml.mm)
 # Parakeet's adoption of the shared Core ML runtime (engines/coreml): C++
 # compiled with the runtime's namespace (QVAC_COREML_NS=parakeet_coreml).
 set(PARAKEET_COREML_RUNTIME_GLUE_SOURCES
@@ -255,6 +257,7 @@ set(PARAKEET_TINYASR_SOURCES
     src/tinyasr/tinyasr_model.cpp
     src/tinyasr/tinyasr_zipformer.cpp
     src/tinyasr/tinyasr_zapformer.cpp
+    src/tinyasr/tinyasr_coreml_mil.cpp
     src/tinyasr/tinyasr_decoder.cpp
     src/tinyasr/tinyasr_fit.cpp
     src/tinyasr/tinyasr_engine.cpp
@@ -448,7 +451,7 @@ if (PARAKEET_BUILD_LIBRARY)
 
         # OBJECT library so the ARC-compiled Core ML objects fold into libqvac-parakeet
         # (a single archive for the static vcpkg build; no extra install/export target).
-        add_library(parakeet.coreml OBJECT ${PARAKEET_COREML_OBJC_SOURCES})
+        add_library(parakeet.coreml OBJECT ${PARAKEET_COREML_OBJC_SOURCES} ${PARAKEET_TINYASR_COREML_OBJC_SOURCES})
         parakeet_apply_ccache(parakeet.coreml)
         target_include_directories(parakeet.coreml PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -1781,6 +1784,18 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_apply_ccache(test-tinyasr-parity)
     parakeet_register_test(test-tinyasr-parity LABEL "fixture")
     set_property(TEST test-tinyasr-parity PROPERTY SKIP_RETURN_CODE 77)
+
+    if (PARAKEET_COREML)
+        add_executable(test-tinyasr-coreml test/tinyasr/test_tinyasr_coreml.cpp)
+        target_compile_definitions(test-tinyasr-coreml PRIVATE PARAKEET_USE_COREML)
+        target_link_libraries(test-tinyasr-coreml PRIVATE qvac-parakeet ggml parakeet-backend-defs
+            ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
+        target_include_directories(test-tinyasr-coreml PRIVATE src include ggml/include)
+        parakeet_apply_backend_defs(test-tinyasr-coreml)
+        parakeet_apply_ccache(test-tinyasr-coreml)
+        parakeet_register_test(test-tinyasr-coreml LABEL "fixture;coreml")
+        set_property(TEST test-tinyasr-coreml PROPERTY SKIP_RETURN_CODE 77)
+    endif()
 
     # Self-skips (77) without PARAKEET_COREML or MOSS_TRANSCRIBE_COREML_MODEL
     # (a GGUF with its -encoder.mlmodelc staged beside it).

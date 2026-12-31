@@ -4,16 +4,23 @@
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_fbank.h"
 #include "tinyasr/tinyasr_model.h"
+#ifdef PARAKEET_USE_COREML
+#include "tinyasr/tinyasr_coreml.h"
+#endif
 
 #include "parakeet_ctc.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace parakeet::tinyasr {
 namespace {
@@ -69,6 +76,13 @@ void validate_pcm(const float * pcm, size_t samples) {
     }
 }
 
+bool is_coreml_backend_request(const std::string & req) {
+    std::string low = req;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return low == "coreml" || low == "ane" || low == "npu" || low == "neural_engine";
+}
+
 } // namespace
 
 struct Engine::Impl {
@@ -78,15 +92,93 @@ struct Engine::Impl {
     std::atomic<bool> cancel_requested{ false };
     std::mutex mutex;
 
+#ifdef PARAKEET_USE_COREML
+    std::mutex coreml_mutex;
+    std::condition_variable coreml_cv;
+    std::shared_ptr<detail::TinyAsrCoremlEncoder> coreml_encoder;
+    bool coreml_done = true;
+    std::string coreml_error;
+    std::thread coreml_thread;
+
+    ~Impl() {
+        if (coreml_thread.joinable()) {
+            coreml_thread.join();
+        }
+    }
+
+    std::shared_ptr<detail::TinyAsrCoremlEncoder> get_coreml() {
+        std::lock_guard<std::mutex> lk(coreml_mutex);
+        return coreml_encoder;
+    }
+
+    bool wait_coreml(int timeout_ms) {
+        std::unique_lock<std::mutex> lk(coreml_mutex);
+        if (timeout_ms <= 0) {
+            return coreml_encoder != nullptr;
+        }
+        coreml_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return coreml_done; });
+        return coreml_encoder != nullptr;
+    }
+#endif
+
     void load() {
         validate_options(options);
         if (!options.backends_dir.empty()) {
             ::parakeet::set_backends_directory(options.backends_dir);
         }
+
+        const bool want_coreml = is_coreml_backend_request(options.backend);
+        const bool ggml_use_gpu = want_coreml ? false : options.use_gpu;
+        const std::string ggml_backend = want_coreml ? std::string("cpu") : options.backend;
+
         model = std::make_unique<detail::TinyAsrModel>(
-            options.model_path, options.use_gpu, options.n_threads, options.backend);
+            options.model_path, ggml_use_gpu, options.n_threads, ggml_backend);
         const auto & cfg = model->config();
         fbank = std::make_unique<detail::FbankExtractor>(cfg.sample_rate, cfg.n_mels);
+
+        if (want_coreml) {
+#ifdef PARAKEET_USE_COREML
+            const bool warm = detail::TinyAsrCoremlEncoder::has_cached_bundle(
+                *model, options.model_path, options.coreml_cache_dir);
+            if (options.coreml_sync || warm) {
+                std::string err;
+                auto enc = detail::TinyAsrCoremlEncoder::create(
+                    *model, options.model_path, options.coreml_cache_dir, &err);
+                std::lock_guard<std::mutex> lk(coreml_mutex);
+                coreml_encoder = std::move(enc);
+                coreml_error = std::move(err);
+                coreml_done = true;
+                if (!coreml_encoder && !coreml_error.empty()) {
+                    std::fprintf(stderr, "[tinyasr] Core ML ANE unavailable (%s); falling back to %s\n",
+                                 coreml_error.c_str(), model->backend_name());
+                }
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(coreml_mutex);
+                    coreml_done = false;
+                }
+                const std::string mpath = options.model_path;
+                const std::string cdir = options.coreml_cache_dir;
+                coreml_thread = std::thread([this, mpath, cdir]() {
+                    std::string err;
+                    auto enc = detail::TinyAsrCoremlEncoder::create(*model, mpath, cdir, &err);
+                    {
+                        std::lock_guard<std::mutex> lk(coreml_mutex);
+                        coreml_encoder = std::move(enc);
+                        coreml_error = std::move(err);
+                        coreml_done = true;
+                    }
+                    coreml_cv.notify_all();
+                    if (!coreml_encoder && !coreml_error.empty()) {
+                        std::fprintf(stderr, "[tinyasr] background Core ML ANE compile failed (%s); staying on %s\n",
+                                     coreml_error.c_str(), model->backend_name());
+                    }
+                });
+            }
+#else
+            fail("Core ML / Neural Engine backend requires building on Apple with PARAKEET_COREML=ON");
+#endif
+        }
     }
 };
 
@@ -99,6 +191,13 @@ struct Stream::Impl {
     detail::FbankStream fbank_stream;
     detail::EncoderStreamState enc_state;
     detail::TransducerDecoder decoder;
+
+#ifdef PARAKEET_USE_COREML
+    std::shared_ptr<detail::TinyAsrCoremlEncoder> coreml_enc;
+    std::unique_ptr<detail::TinyAsrCoremlState> coreml_state;
+#endif
+    bool used_coreml = false;
+    bool chunk_started = false;
 
     // Sliding fbank buffer holding unconsumed 100 Hz frames [n_pending, n_mels].
     std::vector<float> pending_fbank;
@@ -116,6 +215,20 @@ struct Stream::Impl {
           fbank_stream(*eng->fbank),
           decoder(*eng->model, lang_id, beam_size, max_symbols_per_step, req.hotwords, req.hotword_score) {
         enc_state.init(*eng->model);
+        attach_coreml_if_ready();
+    }
+
+    void attach_coreml_if_ready() {
+#ifdef PARAKEET_USE_COREML
+        if (chunk_started) return;
+        auto enc = engine->get_coreml();
+        if (enc && enc != coreml_enc) {
+            coreml_enc = std::move(enc);
+            coreml_state = coreml_enc->create_state(*engine->model);
+        } else if (coreml_enc && coreml_state) {
+            coreml_state->reset(*engine->model);
+        }
+#endif
     }
 
     int chunk_required_fbank() const noexcept {
@@ -137,12 +250,24 @@ struct Stream::Impl {
         const int stride = chunk_stride_fbank();
         const int n_mels = cfg.n_mels;
 
+        if (!chunk_started && pending_frames >= need) {
+            attach_coreml_if_ready();
+        }
+
         while (pending_frames >= need) {
+            chunk_started = true;
             const auto t_enc = Clock::now();
             int out_frames = 0;
             std::vector<float> enc_out;
             {
                 std::lock_guard<std::mutex> lock(engine->mutex);
+#ifdef PARAKEET_USE_COREML
+                if (coreml_enc && coreml_state) {
+                    enc_out = coreml_enc->encode_chunk(
+                        model, pending_fbank.data(), need, cfg.chunk_frames, lang_id, *coreml_state, out_frames);
+                    used_coreml = true;
+                } else
+#endif
                 if (cfg.arch == Arch::Zipformer) {
                     enc_out = detail::zipformer_encode_chunk(
                         model, pending_fbank.data(), need, cfg.chunk_frames, lang_id, enc_state, out_frames);
@@ -174,6 +299,11 @@ struct Stream::Impl {
         if (pending_frames <= 7) {
             return;
         }
+        if (!chunk_started) {
+            attach_coreml_if_ready();
+        }
+        chunk_started = true;
+
         const int valid_50hz = std::max(1, (pending_frames - 7) / 2);
         std::vector<float> padded = pending_fbank;
         if (pending_frames < need) {
@@ -185,6 +315,13 @@ struct Stream::Impl {
         std::vector<float> enc_out;
         {
             std::lock_guard<std::mutex> lock(engine->mutex);
+#ifdef PARAKEET_USE_COREML
+            if (coreml_enc && coreml_state) {
+                enc_out = coreml_enc->encode_chunk(
+                    model, padded.data(), need, std::min(valid_50hz, cfg.chunk_frames), lang_id, *coreml_state, out_frames);
+                used_coreml = true;
+            } else
+#endif
             if (cfg.arch == Arch::Zipformer) {
                 enc_out = detail::zipformer_encode_chunk(
                     model, padded.data(), need, std::min(valid_50hz, cfg.chunk_frames), lang_id, enc_state, out_frames);
@@ -210,7 +347,16 @@ struct Stream::Impl {
         res.fbank_ms = fbank_ms;
         res.encode_ms = encode_ms;
         res.decode_ms = decode_ms;
+        res.encoder_used_coreml = used_coreml;
+#ifdef PARAKEET_USE_COREML
+        if (used_coreml && coreml_enc) {
+            res.backend = coreml_enc->backend_label();
+        } else {
+            res.backend = engine->model->backend_name();
+        }
+#else
         res.backend = engine->model->backend_name();
+#endif
         return res;
     }
 };
@@ -274,6 +420,9 @@ void Stream::reset(const TranscribeRequest & request) {
     impl_->max_symbols_per_step = request.max_symbols_per_step;
     impl_->fbank_stream.reset();
     impl_->enc_state.init(*impl_->engine->model);
+    impl_->used_coreml = false;
+    impl_->chunk_started = false;
+    impl_->attach_coreml_if_ready();
     impl_->decoder.reset(impl_->lang_id, impl_->beam_size, impl_->max_symbols_per_step,
                          request.hotwords, request.hotword_score);
     impl_->pending_fbank.clear();
@@ -303,7 +452,10 @@ Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, co
     impl_->cancel_requested.store(false);
     const int lang_id = impl_->model->resolve_language(request.language);
 
-    if (request.streaming_chunks) {
+    // Use Core ML ANE chunked streaming for explicit streaming_chunks or utterances > 3 s;
+    // keep very short (<= 3 s) offline calls bidirectional for crisp short-slice scoring.
+    const bool use_coreml_streaming = coreml_ready() && (request.streaming_chunks || samples > (size_t) (3 * sample_rate));
+    if (request.streaming_chunks || use_coreml_streaming) {
         auto stream = create_stream(request);
         stream->accept_waveform(pcm, samples, sample_rate);
         return stream->finalize();
@@ -369,6 +521,30 @@ bool Engine::is_tdt() const noexcept { return impl_->model->config().is_tdt(); }
 int Engine::sample_rate() const noexcept { return impl_->model->config().sample_rate; }
 int Engine::chunk_frames() const noexcept { return impl_->model->config().chunk_frames; }
 const std::vector<std::string> & Engine::languages() const noexcept { return impl_->model->config().lang_codes; }
-const char * Engine::backend_name() const noexcept { return impl_->model->backend_name(); }
+const char * Engine::backend_name() const noexcept {
+#ifdef PARAKEET_USE_COREML
+    if (auto enc = impl_->get_coreml()) {
+        return enc->backend_label();
+    }
+#endif
+    return impl_->model->backend_name();
+}
+
+bool Engine::coreml_ready() const noexcept {
+#ifdef PARAKEET_USE_COREML
+    return impl_->get_coreml() != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool Engine::wait_coreml(int timeout_ms) {
+#ifdef PARAKEET_USE_COREML
+    return impl_->wait_coreml(timeout_ms);
+#else
+    (void) timeout_ms;
+    return false;
+#endif
+}
 
 } // namespace parakeet::tinyasr

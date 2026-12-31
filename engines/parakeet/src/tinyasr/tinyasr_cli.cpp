@@ -45,6 +45,7 @@ bool write_json(const std::string & path, const Result & res) {
         << "  \"text\": \"" << json_escape(res.text) << "\",\n"
         << "  \"language\": \"" << json_escape(res.language) << "\",\n"
         << "  \"backend\": \"" << json_escape(res.backend) << "\",\n"
+        << "  \"encoder_used_coreml\": " << (res.encoder_used_coreml ? "true" : "false") << ",\n"
         << "  \"encoder_frames\": " << res.encoder_frames << ",\n"
         << "  \"mean_log_prob\": " << res.mean_log_prob << ",\n"
         << "  \"fbank_ms\": " << res.fbank_ms << ",\n"
@@ -71,7 +72,8 @@ void print_usage() {
         "usage: %s --model tinyasr.gguf --audio speech.wav [--lang en] [--beam 1]\n"
         "       [--hotwords \"term1,term2\"] [--hotword-score 1.5]\n"
         "       [--stream] [--stream-chunk-ms 320] [--tokens] [--out result.json]\n"
-        "       [--threads 4] [--gpu] [--backend auto|cpu|metal|cuda|vulkan|opencl|hexagon] [--backends-dir dir]\n",
+        "       [--threads 4] [--gpu] [--backend auto|cpu|metal|coreml|ane|npu|cuda|vulkan|opencl|hexagon]\n"
+        "       [--coreml-sync] [--coreml-cache-dir dir] [--backends-dir dir]\n",
         PROGRAM);
 }
 
@@ -104,8 +106,10 @@ bool parse_args(int argc, const char * const * argv, CliArgs & args) {
         else if (flag == "--out")             args.out_path = next();
         else if (flag == "--threads")         args.options.n_threads = std::atoi(next());
         else if (flag == "--gpu")             args.options.use_gpu = true;
-        else if (flag == "--backend")         args.options.backend = next();
-        else if (flag == "--backends-dir")    args.options.backends_dir = next();
+        else if (flag == "--backend")          args.options.backend = next();
+        else if (flag == "--coreml-sync")      args.options.coreml_sync = true;
+        else if (flag == "--coreml-cache-dir") args.options.coreml_cache_dir = next();
+        else if (flag == "--backends-dir")     args.options.backends_dir = next();
         else if (flag == "-h" || flag == "--help") return false;
         else {
             std::fprintf(stderr, "[%s] unknown flag: %s\n", PROGRAM, flag.c_str());

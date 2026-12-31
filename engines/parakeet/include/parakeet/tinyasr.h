@@ -26,10 +26,18 @@ struct Options {
     int n_threads = 4;
     bool use_gpu = false;
     std::string backends_dir;
-    // "auto" follows use_gpu. An explicit backend (e.g. "cpu", "metal", "cuda",
-    // "vulkan", "opencl", "hexagon", or an exact device name such as "CUDA0")
-    // overrides use_gpu and throws if unavailable.
+    // "auto" follows use_gpu. An explicit backend (e.g. "cpu", "metal", "coreml",
+    // "ane", "npu", "cuda", "vulkan", "opencl", "hexagon", or an exact device name
+    // such as "CUDA0") overrides use_gpu and throws if unavailable.
     std::string backend = "auto";
+    // Optional directory for caching compiled Core ML `.mlmodelc` bundles when
+    // using the Apple Neural Engine ("coreml" / "ane" / "npu"). When empty,
+    // caches beside `model_path`.
+    std::string coreml_cache_dir;
+    // When false (default) and no cached `.mlmodelc` exists yet, Core ML compiles
+    // on a background thread while GGML serves immediate takes. When true (or when
+    // a cached bundle already exists on disk), loads synchronously during init.
+    bool coreml_sync = false;
 };
 
 struct TranscribeRequest {
@@ -69,6 +77,7 @@ struct Result {
     double encode_ms = 0.0;
     double decode_ms = 0.0;
     std::string backend;
+    bool encoder_used_coreml = false;
 };
 
 class Engine;
@@ -122,6 +131,8 @@ public:
     int chunk_frames() const noexcept;
     const std::vector<std::string> & languages() const noexcept;
     const char * backend_name() const noexcept;
+    bool coreml_ready() const noexcept;
+    bool wait_coreml(int timeout_ms = 60000);
 
 private:
     friend class Stream;

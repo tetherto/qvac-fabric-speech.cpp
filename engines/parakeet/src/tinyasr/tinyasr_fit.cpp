@@ -7,6 +7,7 @@
 #include "tinyasr/tinyasr_model.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -68,7 +69,15 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
     }
 
     try {
-        detail::TinyAsrModel model(options.model_path, options.use_gpu, options.n_threads, options.backend,
+        std::string req_low = options.backend;
+        std::transform(req_low.begin(), req_low.end(), req_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool is_coreml = req_low == "coreml" || req_low == "ane" ||
+                               req_low == "npu" || req_low == "neural_engine";
+        detail::TinyAsrModel model(options.model_path,
+                                   is_coreml ? false : options.use_gpu,
+                                   options.n_threads,
+                                   is_coreml ? std::string("cpu") : options.backend,
                                    /*metadata_only=*/true);
         (void) model.resolve_language(request.language);
         const auto & cfg = model.config();
