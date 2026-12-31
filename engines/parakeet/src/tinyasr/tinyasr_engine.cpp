@@ -1,0 +1,327 @@
+#include "parakeet/tinyasr.h"
+
+#include "tinyasr/tinyasr_decoder.h"
+#include "tinyasr/tinyasr_encoder.h"
+#include "tinyasr/tinyasr_fbank.h"
+#include "tinyasr/tinyasr_model.h"
+
+#include "parakeet_ctc.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+
+namespace parakeet::tinyasr {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+[[noreturn]] void fail(const std::string & msg) {
+    throw std::runtime_error("tinyasr: " + msg);
+}
+
+} // namespace
+
+struct Engine::Impl {
+    Options options;
+    std::unique_ptr<detail::TinyAsrModel> model;
+    std::unique_ptr<detail::FbankExtractor> fbank;
+    std::atomic<bool> cancel_requested{ false };
+    std::mutex mutex;
+
+    void load() {
+        if (options.model_path.empty()) {
+            fail("model_path is required");
+        }
+        if (!options.backends_dir.empty()) {
+            ::parakeet::set_backends_directory(options.backends_dir);
+        }
+        model = std::make_unique<detail::TinyAsrModel>(
+            options.model_path, options.use_gpu, options.n_threads, options.backend);
+        const auto & cfg = model->config();
+        fbank = std::make_unique<detail::FbankExtractor>(cfg.sample_rate, cfg.n_mels);
+    }
+};
+
+struct Stream::Impl {
+    Engine::Impl * engine = nullptr;
+    int lang_id = 0;
+    int beam_size = 1;
+    int max_symbols_per_step = 10;
+
+    detail::FbankStream fbank_stream;
+    detail::EncoderStreamState enc_state;
+    detail::TransducerDecoder decoder;
+
+    // Sliding fbank buffer holding unconsumed 100 Hz frames [n_pending, n_mels].
+    std::vector<float> pending_fbank;
+    int pending_frames = 0;
+
+    double fbank_ms = 0.0;
+    double encode_ms = 0.0;
+    double decode_ms = 0.0;
+
+    Impl(Engine::Impl * eng, const TranscribeRequest & req)
+        : engine(eng),
+          lang_id(eng->model->resolve_language(req.language)),
+          beam_size(std::max(1, req.beam_size)),
+          max_symbols_per_step(std::max(1, req.max_symbols_per_step)),
+          fbank_stream(*eng->fbank),
+          decoder(*eng->model, lang_id, beam_size, max_symbols_per_step) {
+        enc_state.init(*eng->model);
+    }
+
+    int chunk_required_fbank() const noexcept {
+        const auto & cfg = engine->model->config();
+        const int C = cfg.chunk_frames;
+        // Zipformer needs 3 lookahead 50 Hz frames (= 6 fbank frames) for symmetric 7x7 ConvNeXt.
+        // Zapformer ConvNeXt is causal (left_pad 6, 0 lookahead).
+        return (cfg.arch == Arch::Zipformer) ? (2 * C + 13) : (2 * C + 7);
+    }
+
+    int chunk_stride_fbank() const noexcept {
+        return 2 * engine->model->config().chunk_frames;
+    }
+
+    void process_available_chunks() {
+        const auto & model = *engine->model;
+        const auto & cfg = model.config();
+        const int need = chunk_required_fbank();
+        const int stride = chunk_stride_fbank();
+        const int n_mels = cfg.n_mels;
+
+        while (pending_frames >= need) {
+            const auto t_enc = Clock::now();
+            int out_frames = 0;
+            std::vector<float> enc_out;
+            {
+                std::lock_guard<std::mutex> lock(engine->mutex);
+                if (cfg.arch == Arch::Zipformer) {
+                    enc_out = detail::zipformer_encode_chunk(
+                        model, pending_fbank.data(), need, cfg.chunk_frames, lang_id, enc_state, out_frames);
+                } else {
+                    enc_out = detail::zapformer_encode_chunk(
+                        model, pending_fbank.data(), need, cfg.chunk_frames, lang_id, enc_state, out_frames);
+                }
+            }
+            encode_ms += elapsed_ms(t_enc);
+
+            const auto t_dec = Clock::now();
+            decoder.decode_frames(enc_out.data(), out_frames);
+            decode_ms += elapsed_ms(t_dec);
+
+            // Slide window forward by `stride` fbank frames.
+            pending_fbank.erase(pending_fbank.begin(),
+                                pending_fbank.begin() + (ptrdiff_t) ((size_t) stride * (size_t) n_mels));
+            pending_frames -= stride;
+        }
+    }
+
+    void flush_remaining_fbank() {
+        const auto & model = *engine->model;
+        const auto & cfg = model.config();
+        const int n_mels = cfg.n_mels;
+        const int need = chunk_required_fbank();
+
+        // Drain any remaining fbank frames by zero-padding up to one final chunk.
+        if (pending_frames <= 7) {
+            return;
+        }
+        const int valid_50hz = std::max(1, (pending_frames - 7) / 2);
+        std::vector<float> padded = pending_fbank;
+        if (pending_frames < need) {
+            padded.resize((size_t) need * (size_t) n_mels, 0.0f);
+        }
+
+        const auto t_enc = Clock::now();
+        int out_frames = 0;
+        std::vector<float> enc_out;
+        {
+            std::lock_guard<std::mutex> lock(engine->mutex);
+            if (cfg.arch == Arch::Zipformer) {
+                enc_out = detail::zipformer_encode_chunk(
+                    model, padded.data(), need, std::min(valid_50hz, cfg.chunk_frames), lang_id, enc_state, out_frames);
+            } else {
+                const int chunk_fb = std::max(9, pending_frames);
+                enc_out = detail::zapformer_encode_chunk(
+                    model, pending_fbank.data(), chunk_fb, valid_50hz, lang_id, enc_state, out_frames);
+            }
+        }
+        encode_ms += elapsed_ms(t_enc);
+
+        const auto t_dec = Clock::now();
+        decoder.decode_frames(enc_out.data(), out_frames);
+        decode_ms += elapsed_ms(t_dec);
+
+        pending_fbank.clear();
+        pending_frames = 0;
+    }
+
+    Result snapshot() const {
+        Result res;
+        decoder.extract_result(res);
+        res.fbank_ms = fbank_ms;
+        res.encode_ms = encode_ms;
+        res.decode_ms = decode_ms;
+        res.backend = engine->model->backend_name();
+        return res;
+    }
+};
+
+Stream::Stream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Stream::~Stream() = default;
+Stream::Stream(Stream &&) noexcept = default;
+Stream & Stream::operator=(Stream &&) noexcept = default;
+
+void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate) {
+    if (!impl_) fail("stream moved from");
+    if (sample_rate != impl_->engine->model->config().sample_rate) {
+        fail("audio sample rate must match " + std::to_string(impl_->engine->model->config().sample_rate) + " Hz");
+    }
+    if (!pcm || samples == 0) return;
+
+    const auto t0 = Clock::now();
+    const int n_new = impl_->fbank_stream.push(pcm, samples, impl_->pending_fbank);
+    impl_->pending_frames += n_new;
+    impl_->fbank_ms += elapsed_ms(t0);
+
+    impl_->process_available_chunks();
+}
+
+Result Stream::partial() const {
+    if (!impl_) fail("stream moved from");
+    return impl_->snapshot();
+}
+
+Result Stream::finalize(float tail_silence_s) {
+    if (!impl_) fail("stream moved from");
+    const auto & cfg = impl_->engine->model->config();
+    if (tail_silence_s > 0.0f) {
+        const size_t n_sil = (size_t) std::max<int64_t>(0, (int64_t) (tail_silence_s * (float) cfg.sample_rate));
+        if (n_sil > 0) {
+            std::vector<float> zeros(n_sil, 0.0f);
+            const auto t0 = Clock::now();
+            const int n_new = impl_->fbank_stream.push(zeros.data(), zeros.size(), impl_->pending_fbank);
+            impl_->pending_frames += n_new;
+            impl_->fbank_ms += elapsed_ms(t0);
+            impl_->process_available_chunks();
+        }
+    }
+    {
+        const auto t0 = Clock::now();
+        const int n_new = impl_->fbank_stream.flush(impl_->pending_fbank);
+        impl_->pending_frames += n_new;
+        impl_->fbank_ms += elapsed_ms(t0);
+    }
+    impl_->process_available_chunks();
+    impl_->flush_remaining_fbank();
+    return impl_->snapshot();
+}
+
+void Stream::reset(const TranscribeRequest & request) {
+    if (!impl_) fail("stream moved from");
+    impl_->lang_id = impl_->engine->model->resolve_language(request.language);
+    impl_->beam_size = std::max(1, request.beam_size);
+    impl_->max_symbols_per_step = std::max(1, request.max_symbols_per_step);
+    impl_->fbank_stream.reset();
+    impl_->enc_state.init(*impl_->engine->model);
+    impl_->decoder.reset(impl_->lang_id, impl_->beam_size, impl_->max_symbols_per_step);
+    impl_->pending_fbank.clear();
+    impl_->pending_frames = 0;
+    impl_->fbank_ms = 0.0;
+    impl_->encode_ms = 0.0;
+    impl_->decode_ms = 0.0;
+}
+
+Engine::Engine(const Options & options) : impl_(std::make_unique<Impl>()) {
+    impl_->options = options;
+    impl_->load();
+}
+
+Engine::~Engine() = default;
+
+Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, const TranscribeRequest & request) {
+    if (sample_rate != impl_->model->config().sample_rate) {
+        fail("audio must be sampled at " + std::to_string(impl_->model->config().sample_rate) + " Hz");
+    }
+    if (!pcm || samples == 0) {
+        fail("audio must not be empty");
+    }
+
+    impl_->cancel_requested.store(false);
+    const int lang_id = impl_->model->resolve_language(request.language);
+
+    if (request.streaming_chunks) {
+        auto stream = create_stream(request);
+        stream->accept_waveform(pcm, samples, sample_rate);
+        return stream->finalize();
+    }
+
+    Result res;
+    res.language = impl_->model->config().lang_codes[(size_t) lang_id];
+    res.backend = impl_->model->backend_name();
+
+    const auto t_fb = Clock::now();
+    int n_frames = 0;
+    const std::vector<float> feats = impl_->fbank->compute(pcm, samples, n_frames);
+    res.fbank_ms = elapsed_ms(t_fb);
+    if (impl_->cancel_requested.load()) {
+        res.cancelled = true;
+        return res;
+    }
+    if (n_frames < 9) {
+        return res;
+    }
+
+    const auto t_enc = Clock::now();
+    int out_frames = 0;
+    std::vector<float> enc_out;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->model->config().arch == Arch::Zipformer) {
+            enc_out = detail::zipformer_encode_offline(
+                *impl_->model, feats.data(), n_frames, lang_id, out_frames, -1, &impl_->cancel_requested);
+        } else {
+            enc_out = detail::zapformer_encode_offline(
+                *impl_->model, feats.data(), n_frames, lang_id, out_frames, -1, &impl_->cancel_requested);
+        }
+    }
+    res.encode_ms = elapsed_ms(t_enc);
+
+    if (impl_->cancel_requested.load()) {
+        res.cancelled = true;
+        return res;
+    }
+
+    const auto t_dec = Clock::now();
+    detail::TransducerDecoder dec(*impl_->model, lang_id, request.beam_size, request.max_symbols_per_step);
+    dec.decode_frames(enc_out.data(), out_frames);
+    dec.extract_result(res);
+    res.decode_ms = elapsed_ms(t_dec);
+    res.backend = impl_->model->backend_name();
+    return res;
+}
+
+std::unique_ptr<Stream> Engine::create_stream(const TranscribeRequest & request) {
+    return std::unique_ptr<Stream>(new Stream(std::make_unique<Stream::Impl>(impl_.get(), request)));
+}
+
+void Engine::cancel() noexcept {
+    impl_->cancel_requested.store(true);
+}
+
+Arch Engine::arch() const noexcept { return impl_->model->config().arch; }
+bool Engine::is_tdt() const noexcept { return impl_->model->config().is_tdt(); }
+int Engine::sample_rate() const noexcept { return impl_->model->config().sample_rate; }
+int Engine::chunk_frames() const noexcept { return impl_->model->config().chunk_frames; }
+const std::vector<std::string> & Engine::languages() const noexcept { return impl_->model->config().lang_codes; }
+const char * Engine::backend_name() const noexcept { return impl_->model->backend_name(); }
+
+} // namespace parakeet::tinyasr

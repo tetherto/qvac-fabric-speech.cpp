@@ -5,6 +5,8 @@
 // preflight tool (see include/parakeet/fit.h; --help lists the flags).
 // C entry parakeet_moss_transcribe_cli_main(argc, argv): the moss-transcribe
 // speech-to-text tool (see include/parakeet/moss_transcribe.h).
+// C entry parakeet_tinyasr_cli_main(argc, argv): the tinyasr speech-to-text
+// tool (see include/parakeet/tinyasr.h).
 
 #include "export.h"
 
@@ -15,6 +17,7 @@ extern "C" {
 PARAKEET_API int parakeet_cli_main(int argc, char ** argv);
 PARAKEET_API int parakeet_fit_cli_main(int argc, char ** argv);
 PARAKEET_API int parakeet_moss_transcribe_cli_main(int argc, char ** argv);
+PARAKEET_API int parakeet_tinyasr_cli_main(int argc, char ** argv);
 
 #ifdef __cplusplus
 }

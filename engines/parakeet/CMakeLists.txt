@@ -250,11 +250,22 @@ set(PARAKEET_MOSS_SOURCES
     src/moss/transcribe_cli.cpp
 )
 
-set_source_files_properties(${PARAKEET_MOSS_SOURCES} PROPERTIES
+set(PARAKEET_TINYASR_SOURCES
+    src/tinyasr/tinyasr_fbank.cpp
+    src/tinyasr/tinyasr_model.cpp
+    src/tinyasr/tinyasr_zipformer.cpp
+    src/tinyasr/tinyasr_zapformer.cpp
+    src/tinyasr/tinyasr_decoder.cpp
+    src/tinyasr/tinyasr_engine.cpp
+    src/tinyasr/tinyasr_cli.cpp
+)
+
+set_source_files_properties(${PARAKEET_MOSS_SOURCES} ${PARAKEET_TINYASR_SOURCES} PROPERTIES
     COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-fast-math>")
 
 set(PARAKEET_LIB_SOURCES
     ${PARAKEET_MOSS_SOURCES}
+    ${PARAKEET_TINYASR_SOURCES}
     src/parakeet_ctc.cpp
     src/parakeet_coreml_path.cpp
     src/coreml/parakeet_coreml_shape.cpp
@@ -566,6 +577,10 @@ if (PARAKEET_BUILD_EXECUTABLES)
     add_executable(moss-transcribe src/moss/transcribe_cli_main.cpp)
     target_link_libraries(moss-transcribe PRIVATE qvac-parakeet)
     parakeet_apply_ccache(moss-transcribe)
+
+    add_executable(tinyasr src/tinyasr/tinyasr_cli_main.cpp)
+    target_link_libraries(tinyasr PRIVATE qvac-parakeet)
+    parakeet_apply_ccache(tinyasr)
 endif()
 
 if (PARAKEET_BUILD_TESTS)
@@ -1721,6 +1736,43 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_register_test(test-moss-transcribe-parity LABEL "fixture")
     set_property(TEST test-moss-transcribe-parity PROPERTY SKIP_RETURN_CODE 77)
 
+    set(PARAKEET_TINYASR_TEST_SOURCES
+        ${PARAKEET_TINYASR_SOURCES}
+        src/parakeet_ctc.cpp
+        src/parakeet_log.cpp
+        src/mel_preprocess.cpp
+        src/sentencepiece_bpe.cpp)
+
+    add_executable(test-tinyasr test/tinyasr/test_tinyasr.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr)
+    parakeet_apply_ccache(test-tinyasr)
+    parakeet_register_test(test-tinyasr LABEL "unit")
+
+    if (_qvp_moss_arms)
+        add_executable(test-tinyasr-gpu test/tinyasr/test_tinyasr_gpu.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+        target_link_libraries(test-tinyasr-gpu PRIVATE ggml parakeet-backend-defs)
+        target_include_directories(test-tinyasr-gpu PRIVATE src include ggml/include)
+        target_compile_options(test-tinyasr-gpu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+        parakeet_apply_backend_defs(test-tinyasr-gpu)
+        parakeet_apply_ccache(test-tinyasr-gpu)
+        foreach(_qvp_tinyasr_arm IN LISTS _qvp_moss_arms)
+            parakeet_register_test(test-tinyasr-${_qvp_tinyasr_arm} LABEL "gpu"
+                EXE test-tinyasr-gpu ARGS ${_qvp_tinyasr_arm})
+        endforeach()
+    endif()
+
+    add_executable(test-tinyasr-parity test/tinyasr/test_tinyasr_parity.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-parity PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-parity PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-parity PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-parity)
+    parakeet_apply_ccache(test-tinyasr-parity)
+    parakeet_register_test(test-tinyasr-parity LABEL "fixture")
+    set_property(TEST test-tinyasr-parity PROPERTY SKIP_RETURN_CODE 77)
+
     # Self-skips (77) without PARAKEET_COREML or MOSS_TRANSCRIBE_COREML_MODEL
     # (a GGUF with its -encoder.mlmodelc staged beside it).
     add_executable(test-moss-transcribe-coreml-parity test/moss/test_transcribe_coreml_parity.cpp
@@ -1815,6 +1867,14 @@ if (PARAKEET_BUILD_TESTS)
         set_property(TEST test-converter-moss-transcribe PROPERTY LABELS unit)
         set_property(TEST test-converter-moss-transcribe PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         set_property(TEST test-converter-moss-transcribe PROPERTY SKIP_REGULAR_EXPRESSION "SKIP: ")
+
+        add_test(
+            NAME test-converter-tinyasr
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_convert_tinyasr.py")
+        set_property(TEST test-converter-tinyasr PROPERTY LABELS unit)
+        set_property(TEST test-converter-tinyasr PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+        set_property(TEST test-converter-tinyasr PROPERTY SKIP_REGULAR_EXPRESSION "SKIP: ")
     endif()
 
     find_program(PARAKEET_BASH_EXECUTABLE bash)

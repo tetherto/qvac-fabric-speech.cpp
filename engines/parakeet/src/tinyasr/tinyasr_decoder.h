@@ -1,0 +1,57 @@
+#pragma once
+
+#include "parakeet/tinyasr.h"
+#include "tinyasr/tinyasr_model.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace parakeet::tinyasr::detail {
+
+struct Hypothesis {
+    std::vector<int32_t> tokens;
+    std::vector<int> frames;
+    std::vector<int32_t> ctx; // length = context_size
+    std::vector<float> lstm_h;
+    std::vector<float> lstm_c;
+    std::vector<float> dec_proj; // [joiner_dim]
+    float log_prob = 0.0f;
+    int skip_frames = 0; // TDT remaining frame skip across frames/chunks
+};
+
+class TransducerDecoder {
+public:
+    TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step);
+
+    void reset(int lang_id, int beam_size, int max_symbols_per_step);
+
+    // Feed encoded frames: enc_out is row-major [n_frames, encoder_out_dim].
+    void decode_frames(const float * enc_out, int n_frames);
+
+    // Format current best hypothesis into Result tokens + text.
+    void extract_result(Result & out) const;
+
+    int total_frames() const noexcept { return global_frame_; }
+
+    // Format token IDs to UTF-8 display text using language writing rules.
+    static std::string format_tokens(const ModelConfig & cfg, int lang_id, const std::vector<int32_t> & ids);
+
+private:
+    void init_hypothesis(Hypothesis & hyp) const;
+    void compute_decoder_proj(Hypothesis & hyp) const;
+    void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame) const;
+    void project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const;
+    void decode_greedy(const std::vector<float> & enc_proj, int n_frames);
+    void decode_beam(const std::vector<float> & enc_proj, int n_frames);
+
+    const TinyAsrModel & model_;
+    int lang_id_ = 0;
+    int beam_size_ = 1;
+    int max_symbols_per_step_ = 10;
+    std::vector<int32_t> allowed_ids_;
+    std::vector<Hypothesis> hyps_;
+    int global_frame_ = 0;
+};
+
+} // namespace parakeet::tinyasr::detail
