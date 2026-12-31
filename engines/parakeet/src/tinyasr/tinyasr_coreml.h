@@ -12,6 +12,13 @@
 
 namespace parakeet::tinyasr::detail {
 
+enum class CoremlUnits {
+    all,
+    cpu_and_ane,
+    cpu_and_gpu,
+    cpu_only,
+};
+
 struct CoremlPlanStats {
     bool available = false;
     int ane_ops = 0;
@@ -31,14 +38,40 @@ class TinyAsrCoremlEncoder {
 public:
     virtual ~TinyAsrCoremlEncoder() = default;
 
+    // Resolve the deterministic on-disk `.mlmodelc` cache path for `model`.
+    static std::string resolve_cached_bundle(const TinyAsrModel & model,
+                                             const std::string & model_path,
+                                             const std::string & cache_dir);
+
+    // True when `bundle_path` looks like a complete compiled `.mlmodelc` directory.
+    static bool is_valid_compiled_bundle(const std::string & bundle_path);
+
     // True when a valid pre-compiled `.mlmodelc` bundle for `model` already sits
-    // in the cache directory (warm load takes ~80 ms).
+    // in the cache directory (warm load takes ~60-80 ms).
     static bool has_cached_bundle(const TinyAsrModel & model,
                                   const std::string & model_path,
                                   const std::string & cache_dir);
 
-    // Create (loading from persistent `.mlmodelc` cache or compiling on-device).
-    // Returns nullptr and writes `err_out` if Core ML is unavailable or fails.
+    // Ensure a compiled `.mlmodelc` exists in `cache_dir` (generating and
+    // compiling on-device via CoreML.framework on a cache miss). Returns the
+    // compiled bundle path on success, or an empty string with `err_out` set.
+    static std::string prepare_compiled_bundle(const TinyAsrModel & model,
+                                               const std::string & model_path,
+                                               const std::string & cache_dir,
+                                               bool * cache_hit_out = nullptr,
+                                               double * compile_ms_out = nullptr,
+                                               std::string * err_out = nullptr);
+
+    // Load a compiled `.mlmodelc` bundle with explicit compute units (never
+    // reads environment variables).
+    static std::unique_ptr<TinyAsrCoremlEncoder> load_compiled_bundle(const std::string & bundle_path,
+                                                                      CoremlUnits units,
+                                                                      bool cache_hit = true,
+                                                                      double compile_ms = 0.0,
+                                                                      std::string * err_out = nullptr);
+
+    // Convenience helper: prepare (or hit cache) and load with units resolved
+    // from PARAKEET_COREML_COMPUTE_UNITS (default cpu_and_ane).
     static std::unique_ptr<TinyAsrCoremlEncoder> create(const TinyAsrModel & model,
                                                         const std::string & model_path,
                                                         const std::string & cache_dir,

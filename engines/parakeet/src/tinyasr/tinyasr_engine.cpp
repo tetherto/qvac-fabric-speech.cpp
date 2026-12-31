@@ -4,23 +4,31 @@
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_fbank.h"
 #include "tinyasr/tinyasr_model.h"
-#ifdef PARAKEET_USE_COREML
+#if defined(PARAKEET_USE_COREML)
 #include "tinyasr/tinyasr_coreml.h"
+#include "tinyasr/tinyasr_coreml_mil.h"
+#if defined(QVAC_COREML_NS)
+#include "qvac_coreml/manager.h"
+#include "qvac_coreml/options.h"
+#include "qvac_coreml/slot.h"
+#endif
 #endif
 
 #include "parakeet_ctc.h"
+#include "parakeet_log.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
-#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
-#include <thread>
+#include <string>
+#include <vector>
 
 namespace parakeet::tinyasr {
 namespace {
@@ -83,6 +91,85 @@ bool is_coreml_backend_request(const std::string & req) {
     return low == "coreml" || low == "ane" || low == "npu" || low == "neural_engine";
 }
 
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+namespace qcm = QVAC_COREML_NS;
+
+std::string canonical_path_str(const std::string & path) {
+    if (path.empty()) return path;
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::weakly_canonical(path, ec);
+    if (ec) p = std::filesystem::absolute(path, ec).lexically_normal();
+    return ec ? path : p.string();
+}
+
+detail::CoremlUnits map_compute_units(qcm::ComputeUnits u) {
+    switch (u) {
+        case qcm::ComputeUnits::all:         return detail::CoremlUnits::all;
+        case qcm::ComputeUnits::cpu_and_gpu: return detail::CoremlUnits::cpu_and_gpu;
+        case qcm::ComputeUnits::cpu_only:    return detail::CoremlUnits::cpu_only;
+        case qcm::ComputeUnits::cpu_and_ane:
+        default:                             return detail::CoremlUnits::cpu_and_ane;
+    }
+}
+
+// Plain function pointer: captures no Engine or model state, safe across
+// Engine destruction and process exit (coordinated by parakeet_coreml).
+qcm::PrepareResult prepare_tinyasr_coreml_slot(const qcm::PrepareRequest & req, qcm::PrepareContext & ctx) {
+    qcm::PrepareResult out;
+    if (ctx.abandoned()) {
+        out.error = qcm::Error::transient("prepare abandoned");
+        return out;
+    }
+    try {
+        ctx.phase(qcm::PreparePhase::generating);
+        detail::TinyAsrModel model(req.source.path, /*use_gpu=*/false, /*n_threads=*/2, "cpu");
+        if (ctx.abandoned()) {
+            out.error = qcm::Error::transient("prepare abandoned");
+            return out;
+        }
+        ctx.phase(qcm::PreparePhase::compiling);
+        bool cache_hit = false;
+        double compile_ms = 0.0;
+        std::string err;
+        const std::string bundle = detail::TinyAsrCoremlEncoder::prepare_compiled_bundle(
+            model, req.source.path, req.cache_dir, &cache_hit, &compile_ms, &err);
+        if (bundle.empty()) {
+            out.error = qcm::Error::transient(err.empty() ? "Core ML prepare failed" : err);
+            return out;
+        }
+        out.artifact_path = canonical_path_str(bundle);
+        out.artifact_key = req.key;
+        out.cache_hit = cache_hit;
+        return out;
+    } catch (const std::exception & e) {
+        out.error = qcm::Error::transient(e.what());
+        return out;
+    } catch (...) {
+        out.error = qcm::Error::transient("unknown error preparing TinyASR Core ML bundle");
+        return out;
+    }
+}
+
+qcm::LoadResult load_tinyasr_coreml_slot(const qcm::LoadRequest & req) {
+    qcm::LoadResult out;
+    if (req.artifact_path.empty() || !detail::TinyAsrCoremlEncoder::is_valid_compiled_bundle(req.artifact_path)) {
+        out.artifact_gone = true;
+        out.error = qcm::Error::transient("compiled Core ML bundle is missing");
+        return out;
+    }
+    std::string err;
+    auto enc = detail::TinyAsrCoremlEncoder::load_compiled_bundle(
+        req.artifact_path, map_compute_units(req.units), /*cache_hit=*/true, /*compile_ms=*/0.0, &err);
+    if (!enc) {
+        out.rejected = true;
+        out.error = qcm::Error::transient(err.empty() ? "MLModel load failed" : err);
+        return out;
+    }
+    out.model = std::shared_ptr<detail::TinyAsrCoremlEncoder>(std::move(enc));
+    return out;
+}
+#endif
+
 } // namespace
 
 struct Engine::Impl {
@@ -92,32 +179,31 @@ struct Engine::Impl {
     std::atomic<bool> cancel_requested{ false };
     std::mutex mutex;
 
-#ifdef PARAKEET_USE_COREML
-    std::mutex coreml_mutex;
-    std::condition_variable coreml_cv;
-    std::shared_ptr<detail::TinyAsrCoremlEncoder> coreml_encoder;
-    bool coreml_done = true;
-    std::string coreml_error;
-    std::thread coreml_thread;
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+    std::shared_ptr<qcm::Slot> coreml_slot;
+    std::shared_ptr<qcm::Group> coreml_group;
+    bool coreml_strict = false;
 
-    ~Impl() {
-        if (coreml_thread.joinable()) {
-            coreml_thread.join();
+    qcm::Handle acquire_coreml_if_ready() const {
+        if (!coreml_slot || coreml_slot->state() != qcm::SlotState::ready) return {};
+        try {
+            auto acq = coreml_slot->acquire(qcm::Demand::if_ready);
+            return std::move(acq.model);
+        } catch (const qcm::CoremlError &) {
+            return {};
         }
     }
 
-    std::shared_ptr<detail::TinyAsrCoremlEncoder> get_coreml() {
-        std::lock_guard<std::mutex> lk(coreml_mutex);
-        return coreml_encoder;
+    bool coreml_ready() const noexcept {
+        return coreml_slot != nullptr && coreml_slot->state() == qcm::SlotState::ready;
     }
 
     bool wait_coreml(int timeout_ms) {
-        std::unique_lock<std::mutex> lk(coreml_mutex);
-        if (timeout_ms <= 0) {
-            return coreml_encoder != nullptr;
-        }
-        coreml_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return coreml_done; });
-        return coreml_encoder != nullptr;
+        if (!coreml_slot) return false;
+        if (coreml_ready()) return true;
+        if (timeout_ms <= 0 || !coreml_group) return false;
+        coreml_group->wait(std::chrono::milliseconds(timeout_ms));
+        return coreml_ready();
     }
 #endif
 
@@ -137,45 +223,80 @@ struct Engine::Impl {
         fbank = std::make_unique<detail::FbankExtractor>(cfg.sample_rate, cfg.n_mels);
 
         if (want_coreml) {
-#ifdef PARAKEET_USE_COREML
-            const bool warm = detail::TinyAsrCoremlEncoder::has_cached_bundle(
-                *model, options.model_path, options.coreml_cache_dir);
-            if (options.coreml_sync || warm) {
-                std::string err;
-                auto enc = detail::TinyAsrCoremlEncoder::create(
-                    *model, options.model_path, options.coreml_cache_dir, &err);
-                std::lock_guard<std::mutex> lk(coreml_mutex);
-                coreml_encoder = std::move(enc);
-                coreml_error = std::move(err);
-                coreml_done = true;
-                if (!coreml_encoder && !coreml_error.empty()) {
-                    std::fprintf(stderr, "[tinyasr] Core ML ANE unavailable (%s); falling back to %s\n",
-                                 coreml_error.c_str(), model->backend_name());
-                }
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+            qcm::Options cm_opts;
+            if (!options.coreml_cache_dir.empty()) {
+                cm_opts.cache_dir = options.coreml_cache_dir;
+            }
+            const qcm::Resolved resolved = qcm::resolve_coreml(cm_opts, "PARAKEET");
+            if (!resolved.enabled()) {
+                PARAKEET_LOG_INFO("tinyasr: Core ML disabled (%s); running on %s\n",
+                                  resolved.disabled_reason.c_str(), model->backend_name());
+                return;
+            }
+
+            coreml_strict = resolved.strict();
+            const std::string canon_model = canonical_path_str(options.model_path);
+            const std::string cache_dir = !resolved.cache_dir.empty()
+                ? resolved.cache_dir
+                : std::filesystem::path(canon_model).parent_path().string();
+
+            const std::string cached_bundle =
+                detail::TinyAsrCoremlEncoder::resolve_cached_bundle(*model, canon_model, cache_dir);
+            const bool warm = detail::TinyAsrCoremlEncoder::is_valid_compiled_bundle(cached_bundle);
+
+            qcm::SlotSpec spec;
+            spec.engine = "tinyasr";
+            spec.stage = "encoder";
+            spec.units = resolved.units_or(qcm::ComputeUnits::cpu_and_ane);
+            spec.load_fn = &load_tinyasr_coreml_slot;
+            spec.shareable = true;
+            spec.geometry = {
+                static_cast<int64_t>(cfg.arch),
+                static_cast<int64_t>(cfg.chunk_frames),
+                static_cast<int64_t>(cfg.n_mels),
+                static_cast<int64_t>(cfg.encoder_out_dim),
+            };
+            if (warm) {
+                spec.route = qcm::Route::prebuilt;
+                spec.artifact_path = canonical_path_str(cached_bundle);
             } else {
-                {
-                    std::lock_guard<std::mutex> lk(coreml_mutex);
-                    coreml_done = false;
+                spec.route = qcm::Route::generate;
+                spec.prepare.key = detail::tinyasr_coreml_cache_key(*model, canon_model);
+                spec.prepare.source.path = canon_model;
+                spec.prepare.cache_dir = cache_dir;
+                spec.prepare_fn = &prepare_tinyasr_coreml_slot;
+            }
+
+            qcm::SlotPolicy policy = qcm::SlotPolicy::from(resolved);
+            policy.cache_dir = cache_dir;
+            auto manager = qcm::Manager::instance();
+            coreml_slot = manager->make_slot(std::move(spec), std::move(policy));
+
+            const bool sync_wait = options.coreml_sync || warm || coreml_strict;
+            coreml_group = manager->issue_group(
+                qcm::GroupKind::construction,
+                { qcm::GroupRequest{ coreml_slot, qcm::Priority::minimal } },
+                /*waited=*/sync_wait);
+
+            if (sync_wait) {
+                coreml_group->wait();
+                if (!coreml_ready()) {
+                    const qcm::SlotStatus st = coreml_slot->status();
+                    const std::string reason = st.reason.empty() ? "unknown error" : st.reason;
+                    if (coreml_strict) {
+                        fail("Core ML ANE unavailable and Core ML is required: " + reason);
+                    }
+                    PARAKEET_LOG_WARN("tinyasr: Core ML ANE unavailable (%s); falling back to %s\n",
+                                      reason.c_str(), model->backend_name());
                 }
-                const std::string mpath = options.model_path;
-                const std::string cdir = options.coreml_cache_dir;
-                coreml_thread = std::thread([this, mpath, cdir]() {
-                    std::string err;
-                    auto enc = detail::TinyAsrCoremlEncoder::create(*model, mpath, cdir, &err);
-                    {
-                        std::lock_guard<std::mutex> lk(coreml_mutex);
-                        coreml_encoder = std::move(enc);
-                        coreml_error = std::move(err);
-                        coreml_done = true;
-                    }
-                    coreml_cv.notify_all();
-                    if (!coreml_encoder && !coreml_error.empty()) {
-                        std::fprintf(stderr, "[tinyasr] background Core ML ANE compile failed (%s); staying on %s\n",
-                                     coreml_error.c_str(), model->backend_name());
-                    }
-                });
             }
 #else
+            if (std::getenv("PARAKEET_COREML_DISABLE") != nullptr) {
+                PARAKEET_LOG_INFO("tinyasr: Core ML disabled (PARAKEET_COREML_DISABLE); running on %s\n",
+                                  model->backend_name());
+                return;
+            }
             fail("Core ML / Neural Engine backend requires building on Apple with PARAKEET_COREML=ON");
 #endif
         }
@@ -192,8 +313,8 @@ struct Stream::Impl {
     detail::EncoderStreamState enc_state;
     detail::TransducerDecoder decoder;
 
-#ifdef PARAKEET_USE_COREML
-    std::shared_ptr<detail::TinyAsrCoremlEncoder> coreml_enc;
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+    qcm::Handle coreml_handle;
     std::unique_ptr<detail::TinyAsrCoremlState> coreml_state;
 #endif
     bool used_coreml = false;
@@ -219,14 +340,22 @@ struct Stream::Impl {
     }
 
     void attach_coreml_if_ready() {
-#ifdef PARAKEET_USE_COREML
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
         if (chunk_started) return;
-        auto enc = engine->get_coreml();
-        if (enc && enc != coreml_enc) {
-            coreml_enc = std::move(enc);
-            coreml_state = coreml_enc->create_state(*engine->model);
-        } else if (coreml_enc && coreml_state) {
-            coreml_state->reset(*engine->model);
+        qcm::Handle h = engine->acquire_coreml_if_ready();
+        if (h) {
+            auto * new_enc = h->as<detail::TinyAsrCoremlEncoder>();
+            auto * cur_enc = coreml_handle ? coreml_handle->as<detail::TinyAsrCoremlEncoder>() : nullptr;
+            if (new_enc != cur_enc || !coreml_state) {
+                coreml_handle = std::move(h);
+                coreml_state = new_enc->create_state(*engine->model);
+            } else {
+                coreml_handle = std::move(h);
+                coreml_state->reset(*engine->model);
+            }
+        } else {
+            coreml_handle.reset();
+            coreml_state.reset();
         }
 #endif
     }
@@ -241,6 +370,27 @@ struct Stream::Impl {
 
     int chunk_stride_fbank() const noexcept {
         return 2 * engine->model->config().chunk_frames;
+    }
+
+    std::vector<float> run_coreml_chunk(const detail::TinyAsrModel & model,
+                                        const float * fbank_chunk,
+                                        int chunk_fbank_frames,
+                                        int valid_50hz,
+                                        int & out_frames) {
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+        try {
+            auto pred_lock = coreml_handle->lock_for_prediction();
+            auto * enc = coreml_handle->as<detail::TinyAsrCoremlEncoder>();
+            return enc->encode_chunk(model, fbank_chunk, chunk_fbank_frames, valid_50hz, lang_id, *coreml_state, out_frames);
+        } catch (const std::exception & e) {
+            coreml_handle->retire(e.what());
+            PARAKEET_LOG_WARN("tinyasr: Core ML prediction failed (%s); retiring Core ML encoder\n", e.what());
+            throw;
+        }
+#else
+        (void) model; (void) fbank_chunk; (void) chunk_fbank_frames; (void) valid_50hz; (void) out_frames;
+        fail("Core ML not compiled");
+#endif
     }
 
     void process_available_chunks() {
@@ -261,10 +411,9 @@ struct Stream::Impl {
             std::vector<float> enc_out;
             {
                 std::lock_guard<std::mutex> lock(engine->mutex);
-#ifdef PARAKEET_USE_COREML
-                if (coreml_enc && coreml_state) {
-                    enc_out = coreml_enc->encode_chunk(
-                        model, pending_fbank.data(), need, cfg.chunk_frames, lang_id, *coreml_state, out_frames);
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+                if (coreml_handle && coreml_state) {
+                    enc_out = run_coreml_chunk(model, pending_fbank.data(), need, cfg.chunk_frames, out_frames);
                     used_coreml = true;
                 } else
 #endif
@@ -315,10 +464,9 @@ struct Stream::Impl {
         std::vector<float> enc_out;
         {
             std::lock_guard<std::mutex> lock(engine->mutex);
-#ifdef PARAKEET_USE_COREML
-            if (coreml_enc && coreml_state) {
-                enc_out = coreml_enc->encode_chunk(
-                    model, padded.data(), need, std::min(valid_50hz, cfg.chunk_frames), lang_id, *coreml_state, out_frames);
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+            if (coreml_handle && coreml_state) {
+                enc_out = run_coreml_chunk(model, padded.data(), need, std::min(valid_50hz, cfg.chunk_frames), out_frames);
                 used_coreml = true;
             } else
 #endif
@@ -348,9 +496,9 @@ struct Stream::Impl {
         res.encode_ms = encode_ms;
         res.decode_ms = decode_ms;
         res.encoder_used_coreml = used_coreml;
-#ifdef PARAKEET_USE_COREML
-        if (used_coreml && coreml_enc) {
-            res.backend = coreml_enc->backend_label();
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+        if (used_coreml && coreml_handle) {
+            res.backend = coreml_handle->as<detail::TinyAsrCoremlEncoder>()->backend_label();
         } else {
             res.backend = engine->model->backend_name();
         }
@@ -522,24 +670,24 @@ int Engine::sample_rate() const noexcept { return impl_->model->config().sample_
 int Engine::chunk_frames() const noexcept { return impl_->model->config().chunk_frames; }
 const std::vector<std::string> & Engine::languages() const noexcept { return impl_->model->config().lang_codes; }
 const char * Engine::backend_name() const noexcept {
-#ifdef PARAKEET_USE_COREML
-    if (auto enc = impl_->get_coreml()) {
-        return enc->backend_label();
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+    if (auto h = impl_->acquire_coreml_if_ready()) {
+        return h->as<detail::TinyAsrCoremlEncoder>()->backend_label();
     }
 #endif
     return impl_->model->backend_name();
 }
 
 bool Engine::coreml_ready() const noexcept {
-#ifdef PARAKEET_USE_COREML
-    return impl_->get_coreml() != nullptr;
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
+    return impl_->coreml_ready();
 #else
     return false;
 #endif
 }
 
 bool Engine::wait_coreml(int timeout_ms) {
-#ifdef PARAKEET_USE_COREML
+#if defined(PARAKEET_USE_COREML) && defined(QVAC_COREML_NS)
     return impl_->wait_coreml(timeout_ms);
 #else
     (void) timeout_ms;

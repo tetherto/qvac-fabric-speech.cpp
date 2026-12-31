@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <sstream>
 
@@ -74,12 +75,27 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         const bool is_coreml = req_low == "coreml" || req_low == "ane" ||
                                req_low == "npu" || req_low == "neural_engine";
+        const bool coreml_disabled = std::getenv("PARAKEET_COREML_DISABLE") != nullptr;
+#ifndef PARAKEET_USE_COREML
+        if (is_coreml && !coreml_disabled) {
+            result.reason = "no-backend-device";
+            result.report = "Core ML backend requires building on Apple with PARAKEET_COREML=ON.\n";
+            return result;
+        }
+#endif
         detail::TinyAsrModel model(options.model_path,
                                    is_coreml ? false : options.use_gpu,
                                    options.n_threads,
                                    is_coreml ? std::string("cpu") : options.backend,
                                    /*metadata_only=*/true);
         (void) model.resolve_language(request.language);
+#ifdef PARAKEET_USE_COREML
+        if (is_coreml && !coreml_disabled) {
+            result.reason = "coreml-memory-estimate-unavailable";
+            result.report = "Core ML encoder memory cannot be projected by the ggml fit estimator.\n";
+            return result;
+        }
+#endif
         const auto & cfg = model.config();
 
         const double samples_d = std::ceil(audio_seconds * (double) cfg.sample_rate);

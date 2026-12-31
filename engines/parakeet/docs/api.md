@@ -25,8 +25,10 @@ Include `<parakeet/parakeet.h>` for the complete surface or individual headers.
 | `parakeet_log_set` | Install the host logging sink; ggml's messages go to the same sink. It returns only after every callback still running on the previous sink has returned (background Core ML loads may log from other threads), so the previous user data can be freed right after; it never waits for the calling thread's own callbacks |
 | `parakeet_cli_main` | Embed the same CLI entry point exported by the library |
 | `moss::TranscribeEngine::transcribe` | MOSS transcription with speakers, timestamps and hotwords; separate API in `<parakeet/moss_transcribe.h>`, see [MOSS guide](moss-transcribe.md); `encoder_on_coreml()` and `TranscribeResult::encoder_backend` report the [Core ML encoder sidecar](moss-transcribe.md#core-ml-encoder-sidecar) |
+| `tinyasr::Engine` / `tinyasr::Stream` | Native TinyASR (Zipformer2 & Zapformer, 76+ languages) offline and causal streaming ASR with hotwords and on-device Apple Neural Engine (Core ML) compilation; separate API in `<parakeet/tinyasr.h>`, see [TinyASR guide](tinyasr.md) |
 | `fit_params` | Memory-fit preflight: project whether a GGUF + workload fits the device without loading weights (`<parakeet/fit.h>`) |
 | `moss::fit_params` | MOSS-Transcribe metadata-only projection for an explicit audio duration and transcription request (`<parakeet/moss_transcribe_fit.h>`) |
+| `tinyasr::fit_params` | TinyASR metadata-only projection for an explicit audio duration and request (`<parakeet/tinyasr_fit.h>`); returns `coreml-memory-estimate-unavailable` when Core ML is active |
 | `parakeet_fit_cli_main` | Embed the `parakeet-fit-params` tool entry point |
 
 Minimal one-shot transcription:

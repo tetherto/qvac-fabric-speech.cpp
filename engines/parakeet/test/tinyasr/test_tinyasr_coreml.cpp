@@ -9,6 +9,7 @@
 // Self-skips with exit code 77 when TINYASR_COREML_GGUF is unset.
 
 #include "mel_preprocess.h"
+#include "parakeet/coreml_exit.h"
 #include "parakeet/tinyasr.h"
 #include "parakeet/tinyasr_fit.h"
 #include "tinyasr/tinyasr_coreml.h"
@@ -61,8 +62,9 @@ int main(int argc, char ** argv) {
     fs::remove_all(cache_dir, ec);
     fs::create_directories(cache_dir, ec);
 
-    // 1. Fit API accepts backend="coreml"
+    // 1. Fit API follows QVAC-28901: refuses active Core ML, falls back when PARAKEET_COREML_DISABLE is set
     {
+        ::unsetenv("PARAKEET_COREML_DISABLE");
         Options fit_opts;
         fit_opts.model_path = gguf;
         fit_opts.backend = "coreml";
@@ -70,8 +72,15 @@ int main(int argc, char ** argv) {
         fit_req.language = lang;
         fit_req.streaming_chunks = true;
         auto fit = fit_params(fit_opts, fit_req, 10.0, 0);
-        if (fit.status != parakeet::FitStatus::Success) {
-            return fail("fit_params failed for backend=coreml: " + fit.reason + " (" + fit.report + ")");
+        if (fit.status != parakeet::FitStatus::Error || fit.reason != "coreml-memory-estimate-unavailable") {
+            return fail("expected coreml-memory-estimate-unavailable for active Core ML fit, got status=" +
+                        std::to_string((int) fit.status) + " reason=" + fit.reason);
+        }
+        ::setenv("PARAKEET_COREML_DISABLE", "1", 1);
+        auto fit_disabled = fit_params(fit_opts, fit_req, 10.0, 0);
+        ::unsetenv("PARAKEET_COREML_DISABLE");
+        if (fit_disabled.status != parakeet::FitStatus::Success) {
+            return fail("expected fit_params with PARAKEET_COREML_DISABLE=1 to succeed: " + fit_disabled.reason);
         }
     }
 
@@ -178,10 +187,24 @@ int main(int argc, char ** argv) {
         return fail("transcript mismatch: CPU='" + r_cpu.text + "' vs ANE='" + r_ane.text + "'");
     }
 
-    // 4. Cold background compilation handoff via wait_coreml()
+    // 4. Cold background compilation handoff via parakeet_coreml + wait_coreml() + PARAKEET_COREML_DISABLE policy
     fs::remove_all(cache_dir, ec);
     fs::create_directories(cache_dir, ec);
     {
+        ::setenv("PARAKEET_COREML_DISABLE", "1", 1);
+        Options dis_opts;
+        dis_opts.model_path = gguf;
+        dis_opts.backend = "ane";
+        dis_opts.coreml_cache_dir = cache_dir.string();
+        dis_opts.coreml_sync = true;
+        Engine dis_eng(dis_opts);
+        ::unsetenv("PARAKEET_COREML_DISABLE");
+        if (dis_eng.coreml_ready()) {
+            return fail("expected PARAKEET_COREML_DISABLE=1 to keep TinyASR off Core ML");
+        }
+    }
+    {
+        (void) parakeet::coreml_arm_exit_guard();
         Options bg_opts;
         bg_opts.model_path = gguf;
         bg_opts.backend = "ane";

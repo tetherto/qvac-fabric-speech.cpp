@@ -5,6 +5,7 @@
 #include "gguf.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -132,6 +133,23 @@ void test_invalid_inputs(const std::string & model_path, const std::string & tmp
         bad_lang.language = "zz-nonexistent";
         const FitResult r = project(model_path, 2.0, bad_lang);
         require(r.status == FitStatus::Error && r.reason == "invalid-arguments", "unknown language");
+    }
+    // Core ML fit contract (QVAC-28901): never report a ggml-only verdict as safe
+    // when Core ML is active; return no-backend-device without PARAKEET_USE_COREML.
+    {
+        Options cm_opts;
+        cm_opts.model_path = model_path;
+        cm_opts.backend = "coreml";
+        cm_opts.n_threads = 2;
+        const FitResult r = fit_params(cm_opts, {}, 2.0, 0);
+        require(r.status == FitStatus::Error, "coreml fit must return Error when Core ML is active/absent");
+#ifdef PARAKEET_USE_COREML
+        require(r.reason == "coreml-memory-estimate-unavailable",
+                "expected coreml-memory-estimate-unavailable, got " + r.reason);
+#else
+        require(r.reason == "no-backend-device",
+                "expected no-backend-device without PARAKEET_USE_COREML, got " + r.reason);
+#endif
     }
     // Missing model file
     {

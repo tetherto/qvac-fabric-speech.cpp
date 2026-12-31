@@ -52,9 +52,11 @@ Model implementations
     code and weights as Apache-2.0. The clean-room native C++17 ggml
     implementation covers the Lhotse/Kaldi 80-bin filterbank front end, the
     6-stack Zipformer2 and 4-stack Zapformer encoders (offline and causal
-    chunked streaming), the stateless Conv1D/Conv2/LSTM transducer decoder,
-    RNN-T and TDT joiners, greedy and modified beam search with context
-    biasing, multilingual vocabulary masking, and metadata-only memory fit.
+    chunked streaming), the on-device Core ML MLProgram (MILBlob v2) compiler
+    for Apple Neural Engine execution, the stateless Conv1D/Conv2/LSTM
+    transducer decoder, RNN-T and TDT joiners, greedy and modified beam search
+    with context biasing, multilingual vocabulary masking, and metadata-only
+    memory fit.
 
 =========================================================================
 Python Dependencies

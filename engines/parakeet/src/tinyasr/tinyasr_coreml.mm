@@ -103,26 +103,34 @@ std::string macos_build_version() {
     return "unknown";
 }
 
-MLComputeUnits resolve_compute_units(const char ** label_out) {
+MLComputeUnits to_ml_compute_units(CoremlUnits u, const char ** label_out) {
+    switch (u) {
+        case CoremlUnits::all:
+            if (label_out) *label_out = "CoreML-ALL";
+            return MLComputeUnitsAll;
+        case CoremlUnits::cpu_and_gpu:
+            if (label_out) *label_out = "CoreML-GPU";
+            return MLComputeUnitsCPUAndGPU;
+        case CoremlUnits::cpu_only:
+            if (label_out) *label_out = "CoreML-CPU";
+            return MLComputeUnitsCPUOnly;
+        case CoremlUnits::cpu_and_ane:
+        default:
+            if (label_out) *label_out = "CoreML-ANE";
+            return MLComputeUnitsCPUAndNeuralEngine;
+    }
+}
+
+CoremlUnits env_compute_units() {
     const char * env = std::getenv("PARAKEET_COREML_COMPUTE_UNITS");
     if (env && *env) {
         std::string s(env);
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (s == "all") {
-            if (label_out) *label_out = "CoreML-ALL";
-            return MLComputeUnitsAll;
-        }
-        if (s == "cpu_and_gpu") {
-            if (label_out) *label_out = "CoreML-GPU";
-            return MLComputeUnitsCPUAndGPU;
-        }
-        if (s == "cpu_only") {
-            if (label_out) *label_out = "CoreML-CPU";
-            return MLComputeUnitsCPUOnly;
-        }
+        if (s == "all") return CoremlUnits::all;
+        if (s == "cpu_and_gpu") return CoremlUnits::cpu_and_gpu;
+        if (s == "cpu_only") return CoremlUnits::cpu_only;
     }
-    if (label_out) *label_out = "CoreML-ANE";
-    return MLComputeUnitsCPUAndNeuralEngine;
+    return CoremlUnits::cpu_and_ane;
 }
 
 MLMultiArray * make_fp16_array(const std::vector<int64_t> & shape, bool zero = true) {
@@ -623,6 +631,20 @@ std::filesystem::path resolve_cached_bundle_path(const TinyAsrModel & model,
 
 } // namespace
 
+std::string TinyAsrCoremlEncoder::resolve_cached_bundle(const TinyAsrModel & model,
+                                                        const std::string & model_path,
+                                                        const std::string & cache_dir) {
+    return resolve_cached_bundle_path(model, model_path, cache_dir).string();
+}
+
+bool TinyAsrCoremlEncoder::is_valid_compiled_bundle(const std::string & bundle_path) {
+    try {
+        return !bundle_path.empty() && valid_compiled_bundle(std::filesystem::path(bundle_path));
+    } catch (...) {
+        return false;
+    }
+}
+
 bool TinyAsrCoremlEncoder::has_cached_bundle(const TinyAsrModel & model,
                                              const std::string & model_path,
                                              const std::string & cache_dir) {
@@ -633,11 +655,15 @@ bool TinyAsrCoremlEncoder::has_cached_bundle(const TinyAsrModel & model,
     }
 }
 
-std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::create(const TinyAsrModel & model,
-                                                                   const std::string & model_path,
-                                                                   const std::string & cache_dir,
-                                                                   std::string * err_out) {
+std::string TinyAsrCoremlEncoder::prepare_compiled_bundle(const TinyAsrModel & model,
+                                                          const std::string & model_path,
+                                                          const std::string & cache_dir,
+                                                          bool * cache_hit_out,
+                                                          double * compile_ms_out,
+                                                          std::string * err_out) {
     namespace fs = std::filesystem;
+    if (cache_hit_out) *cache_hit_out = false;
+    if (compile_ms_out) *compile_ms_out = 0.0;
     try {
         const fs::path cached_bundle = resolve_cached_bundle_path(model, model_path, cache_dir);
         const fs::path cache_root = cached_bundle.parent_path();
@@ -646,32 +672,9 @@ std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::create(const TinyAsr
             fs::create_directories(cache_root, ec);
         }
 
-        const char * label = "CoreML-ANE";
-        const MLComputeUnits units = resolve_compute_units(&label);
-
-        auto try_load = [&](const fs::path & bundle, double c_ms, bool hit) -> std::unique_ptr<TinyAsrCoremlEncoder> {
-            @autoreleasepool {
-                const auto t_load = Clock::now();
-                NSURL * url = [NSURL fileURLWithPath:@(bundle.c_str()) isDirectory:YES];
-                MLModelConfiguration * cfg = [MLModelConfiguration new];
-                cfg.computeUnits = units;
-                NSError * err = nil;
-                MLModel * m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-                if (!m) {
-                    if (err_out) *err_out = err ? std::string(err.localizedDescription.UTF8String ?: "") : "MLModel load failed";
-                    return nullptr;
-                }
-                return std::make_unique<TinyAsrCoremlEncoderImpl>(
-                    m, units, label, bundle.string(), c_ms, ms_since(t_load), hit);
-            }
-        };
-
-        // Fast path: load pre-compiled cache hit directly.
         if (valid_compiled_bundle(cached_bundle)) {
-            if (auto enc = try_load(cached_bundle, 0.0, true)) {
-                return enc;
-            }
-            fs::remove_all(cached_bundle, ec);
+            if (cache_hit_out) *cache_hit_out = true;
+            return cached_bundle.string();
         }
 
         // Cold path: emit `.mlpackage`, compile on-device via CoreML.framework, cache atomically.
@@ -706,14 +709,14 @@ std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::create(const TinyAsr
                     *err_out = "MLModel compile failed: " +
                                std::string(err && err.localizedDescription.UTF8String ? err.localizedDescription.UTF8String : "unknown");
                 }
-                return nullptr;
+                return {};
             }
             compiled_tmp = out_url.path.UTF8String ?: "";
         }
 
         if (compiled_tmp.empty()) {
             if (err_out) *err_out = "Core ML compiler returned empty bundle path";
-            return nullptr;
+            return {};
         }
 
         const fs::path tmp_compiled(compiled_tmp);
@@ -721,17 +724,72 @@ std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::create(const TinyAsr
         if (!move_bundle_atomic(tmp_compiled, cached_bundle, &move_err)) {
             fs::remove_all(tmp_compiled, ec);
             if (err_out) *err_out = "failed to move compiled Core ML bundle into cache: " + move_err;
-            return nullptr;
+            return {};
         }
-        const double compile_ms = ms_since(t_compile);
-        return try_load(cached_bundle, compile_ms, false);
+        if (compile_ms_out) *compile_ms_out = ms_since(t_compile);
+        return cached_bundle.string();
+    } catch (const std::exception & e) {
+        if (err_out) *err_out = e.what();
+        return {};
+    } catch (...) {
+        if (err_out) *err_out = "unknown error preparing TinyASR Core ML bundle";
+        return {};
+    }
+}
+
+std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::load_compiled_bundle(const std::string & bundle_path,
+                                                                                 CoremlUnits units_req,
+                                                                                 bool cache_hit,
+                                                                                 double compile_ms,
+                                                                                 std::string * err_out) {
+    try {
+        const char * label = "CoreML-ANE";
+        const MLComputeUnits units = to_ml_compute_units(units_req, &label);
+        @autoreleasepool {
+            const auto t_load = Clock::now();
+            NSURL * url = [NSURL fileURLWithPath:@(bundle_path.c_str()) isDirectory:YES];
+            MLModelConfiguration * cfg = [MLModelConfiguration new];
+            cfg.computeUnits = units;
+            NSError * err = nil;
+            MLModel * m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+            if (!m) {
+                if (err_out) *err_out = err ? std::string(err.localizedDescription.UTF8String ?: "") : "MLModel load failed";
+                return nullptr;
+            }
+            return std::make_unique<TinyAsrCoremlEncoderImpl>(
+                m, units, label, bundle_path, compile_ms, ms_since(t_load), cache_hit);
+        }
     } catch (const std::exception & e) {
         if (err_out) *err_out = e.what();
         return nullptr;
     } catch (...) {
-        if (err_out) *err_out = "unknown error initializing TinyASR Core ML encoder";
+        if (err_out) *err_out = "unknown error loading TinyASR Core ML bundle";
         return nullptr;
     }
+}
+
+std::unique_ptr<TinyAsrCoremlEncoder> TinyAsrCoremlEncoder::create(const TinyAsrModel & model,
+                                                                   const std::string & model_path,
+                                                                   const std::string & cache_dir,
+                                                                   std::string * err_out) {
+    namespace fs = std::filesystem;
+    const CoremlUnits units = env_compute_units();
+    bool cache_hit = false;
+    double compile_ms = 0.0;
+    std::string bundle = prepare_compiled_bundle(model, model_path, cache_dir, &cache_hit, &compile_ms, err_out);
+    if (bundle.empty()) return nullptr;
+    if (auto enc = load_compiled_bundle(bundle, units, cache_hit, compile_ms, err_out)) {
+        return enc;
+    }
+    if (cache_hit) {
+        // Stale or corrupt cache entry: remove and recompile once.
+        std::error_code ec;
+        fs::remove_all(bundle, ec);
+        bundle = prepare_compiled_bundle(model, model_path, cache_dir, &cache_hit, &compile_ms, err_out);
+        if (bundle.empty()) return nullptr;
+        return load_compiled_bundle(bundle, units, false, compile_ms, err_out);
+    }
+    return nullptr;
 }
 
 } // namespace parakeet::tinyasr::detail

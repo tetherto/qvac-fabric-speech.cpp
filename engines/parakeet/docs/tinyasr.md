@@ -37,6 +37,13 @@ on-device compiler (`src/tinyasr/tinyasr_coreml_mil.{h,cpp}`,
 - Compiles once on-device via `+[MLModel compileModelAtURL:completionHandler:]`
   and caches `<stem>.ane-v1-<digest>-<osbuild>.mlmodelc` on disk (~0.45 s MIL
   compile, ~6 s first ANE compile, **57–80 ms** warm loads thereafter).
+- Scheduled through the shared `parakeet_coreml` runtime (`engines/coreml`):
+  single-admission prepare/load lanes, process-wide shared `MLModel` instances,
+  retirement on prediction failure, and coordinated process-exit wait via
+  `parakeet::coreml_arm_exit_guard()` / `parakeet::coreml_shutdown_for_exit()`.
+- Honors `PARAKEET_COREML_DISABLE`, `PARAKEET_COREML_STRICT`,
+  `PARAKEET_COREML_COMPUTE_UNITS` (default `cpu_and_ane`), and
+  `QVAC_COREML_CACHE_DIR` (when `Options::coreml_cache_dir` is empty).
 - Supports synchronous warm loading and optional background cold compilation
   (`Options::coreml_sync = false`, `Engine::wait_coreml()`).
 
@@ -97,7 +104,10 @@ Headers: [`include/parakeet/tinyasr.h`](../include/parakeet/tinyasr.h) and
 - `fit_params(options, request, audio_seconds, margin_bytes)` projects backend
   weight storage, encoder compute graph, streaming caches, host decoder/joiner
   storage, Fbank buffers, and CPU scratch from GGUF metadata alone without reading
-  weights, returning `parakeet::FitResult`.
+  weights, returning `parakeet::FitResult`. When a Core ML backend is active
+  (and `PARAKEET_COREML_DISABLE` is unset), it returns `FitStatus::Error` with
+  `reason = "coreml-memory-estimate-unavailable"` per the shared speech fit
+  contract.
 
 ## Validation & measurements (Apple M4 Max)
 

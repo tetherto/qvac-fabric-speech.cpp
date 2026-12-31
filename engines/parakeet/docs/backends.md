@@ -351,8 +351,11 @@ identity check does not establish transcription accuracy or a speed advantage.
 
 `PARAKEET_COREML=ON` is Apple-only. It enables optional CTC/IndicConformer,
 Unified RNN-T, TDT, EOU, Nemotron, and tagged Sortformer v2.1 FastConformer
-encoder sidecars, and the MOSS-Transcribe-Diarize audio encoder sidecar, whose
-export and routing are in [its guide](moss-transcribe.md#core-ml-encoder-sidecar).
+encoder sidecars, the MOSS-Transcribe-Diarize audio encoder sidecar (whose
+export and routing are in [its guide](moss-transcribe.md#core-ml-encoder-sidecar)),
+and TinyASR's on-device MIL-generated Apple Neural Engine streaming encoder
+([TinyASR Core ML guide](tinyasr.md#apple-neural-engine-core-ml)), scheduled
+through the shared `parakeet_coreml` runtime and process-exit guard.
 Mel preprocessing, the CTC/RNN-T/EOU/Nemotron decoders, and the Sortformer
 transformer/speaker head remain in the normal ggml pipeline; the TDT decoder
 can additionally run on the Neural Engine through the
