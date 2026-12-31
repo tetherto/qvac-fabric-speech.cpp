@@ -12,7 +12,6 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -1705,15 +1704,17 @@ std::string tinyasr_coreml_cache_key(const TinyAsrModel & model,
     hash_str(h2, model_path);
 
     // Include file size + mtime + first 4 KiB header of the GGUF so weight updates invalidate cache.
-    struct stat st {};
-    if (::stat(model_path.c_str(), &st) == 0) {
-        mix(static_cast<int64_t>(st.st_size));
-#if defined(__APPLE__)
-        mix(static_cast<int64_t>(st.st_mtimespec.tv_sec));
-        mix(static_cast<int64_t>(st.st_mtimespec.tv_nsec));
-#else
-        mix(static_cast<int64_t>(st.st_mtime));
-#endif
+    {
+        std::error_code ec;
+        const auto fsize = std::filesystem::file_size(model_path, ec);
+        if (!ec) {
+            mix(static_cast<int64_t>(fsize));
+        }
+        ec.clear();
+        const auto ftime = std::filesystem::last_write_time(model_path, ec);
+        if (!ec) {
+            mix(static_cast<int64_t>(ftime.time_since_epoch().count()));
+        }
     }
     std::ifstream fh(model_path, std::ios::binary);
     if (fh) {

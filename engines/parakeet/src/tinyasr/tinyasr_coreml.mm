@@ -550,7 +550,7 @@ public:
 
     CoremlPlanStats inspect_compute_plan() const override {
         CoremlPlanStats stats;
-        if (@available(macOS 14.4, *)) {
+        if (@available(macOS 14.4, iOS 17.4, *)) {
             @autoreleasepool {
                 NSURL * url = [NSURL fileURLWithPath:@(compiled_path_.c_str()) isDirectory:YES];
                 MLModelConfiguration * cfg = [MLModelConfiguration new];

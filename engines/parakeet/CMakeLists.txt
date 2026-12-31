@@ -1786,9 +1786,20 @@ if (PARAKEET_BUILD_TESTS)
     set_property(TEST test-tinyasr-parity PROPERTY SKIP_RETURN_CODE 77)
 
     if (PARAKEET_COREML)
-        add_executable(test-tinyasr-coreml test/tinyasr/test_tinyasr_coreml.cpp)
+        find_library(PARAKEET_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+        find_library(PARAKEET_COREML_FRAMEWORK     CoreML     REQUIRED)
+        add_executable(test-tinyasr-coreml test/tinyasr/test_tinyasr_coreml.cpp
+            ${PARAKEET_TINYASR_TEST_SOURCES}
+            ${PARAKEET_COREML_OBJC_SOURCES}
+            ${PARAKEET_TINYASR_COREML_OBJC_SOURCES}
+            src/parakeet_coreml_path.cpp
+            src/coreml/parakeet_coreml_shape.cpp
+            src/coreml_exit.cpp)
+        set_source_files_properties(${PARAKEET_COREML_OBJC_SOURCES} ${PARAKEET_TINYASR_COREML_OBJC_SOURCES}
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         target_compile_definitions(test-tinyasr-coreml PRIVATE PARAKEET_USE_COREML)
-        target_link_libraries(test-tinyasr-coreml PRIVATE qvac-parakeet ggml parakeet-backend-defs
+        parakeet_test_use_coreml_runtime(test-tinyasr-coreml)
+        target_link_libraries(test-tinyasr-coreml PRIVATE ggml parakeet-backend-defs
             ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
         target_include_directories(test-tinyasr-coreml PRIVATE src include ggml/include)
         parakeet_apply_backend_defs(test-tinyasr-coreml)
