@@ -2,6 +2,7 @@
 #include "tinyasr/tinyasr_ops.h"
 
 #include "backend_util.h"
+#include "fit_util.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -50,10 +51,11 @@ struct ZapScheduler {
         if (sched) ggml_backend_sched_free(sched);
     }
 
-    void run(ggml_cgraph * gf, const std::vector<GraphHostInput> & inputs,
-             const std::vector<GraphHostOutput> & outputs) {
-        ggml_backend_sched_reset(sched);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+    static void run_with_sched(ggml_backend_sched_t s, ggml_backend_t cpu_threads, int threads,
+                               ggml_cgraph * gf, const std::vector<GraphHostInput> & inputs,
+                               const std::vector<GraphHostOutput> & outputs) {
+        ggml_backend_sched_reset(s);
+        if (!ggml_backend_sched_alloc_graph(s, gf)) {
             fail("ggml_backend_sched_alloc_graph failed");
         }
         for (const auto & in : inputs) {
@@ -61,8 +63,8 @@ struct ZapScheduler {
                 ggml_backend_tensor_set(in.tensor, in.data.data(), 0, in.data.size() * sizeof(float));
             }
         }
-        ::parakeet::backend_set_n_threads(cpu_for_threads, n_threads);
-        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+        ::parakeet::backend_set_n_threads(cpu_threads, threads);
+        if (ggml_backend_sched_graph_compute(s, gf) != GGML_STATUS_SUCCESS) {
             fail("ggml_backend_sched_graph_compute failed");
         }
         for (const auto & out : outputs) {
@@ -72,6 +74,27 @@ struct ZapScheduler {
                 ggml_backend_tensor_get(out.tensor, out.dst->data(), 0, n * sizeof(float));
             }
         }
+    }
+
+    void run(ggml_cgraph * gf, const std::vector<GraphHostInput> & inputs,
+             const std::vector<GraphHostOutput> & outputs) {
+        run_with_sched(sched, cpu_for_threads, n_threads, gf, inputs, outputs);
+    }
+
+    EncoderMemory measure(ggml_cgraph * gf, ggml_context * graph_ctx) {
+        ::parakeet::backend_set_n_threads(cpu_for_threads, n_threads);
+        size_t sizes[2] = { 0, 0 };
+        if (!ggml_backend_sched_reserve_size(sched, gf, sizes)) {
+            fail("scheduler measurement failed");
+        }
+        EncoderMemory mem;
+        mem.device_bytes = sizes[0];
+        mem.host_compute_bytes = sizes[1];
+        mem.host_bytes = fitutil::sat_add(
+            (uint64_t) ggml_backend_sched_get_host_size(sched),
+            fitutil::sat_add((uint64_t) ggml_get_mem_size(graph_ctx), (uint64_t) ggml_context_overhead()));
+        mem.cpu_work_bytes = ggml_backend_sched_get_work_size(sched, cpu_for_threads);
+        return mem;
     }
 };
 
@@ -540,6 +563,114 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
     return result;
 }
 
+EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size) {
+    const auto & cfg = model.config();
+    const int orig_T_50 = (n_frames - 7) / 2;
+    if (orig_T_50 <= 0) return {};
+
+    const int ds_max = cfg.max_downsampling_factor();
+    const int pad_50 = (ds_max > 1) ? ((-orig_T_50 % ds_max + ds_max) % ds_max) : 0;
+
+    const int max_nodes = 16384 + cfg.total_layers() * 640;
+    const size_t ctx_bytes = (size_t) max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false);
+    ggml_context * ctx = ggml_init({ ctx_bytes, nullptr, true });
+    if (!ctx) fail("graph context allocation failed");
+
+    EncoderMemory mem;
+    try {
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        std::vector<GraphHostInput> host_inputs;
+
+        ggml_tensor * fb_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, cfg.n_mels, n_frames, 1, 1);
+        ggml_set_input(fb_in);
+
+        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, 0, nullptr, nullptr, host_inputs);
+        if (pad_50 > 0) {
+            x = repeat_last_pad_dim1(ctx, x, pad_50);
+        }
+
+        for (int s = 0; s < cfg.n_stacks; ++s) {
+            const int d = cfg.encoder_dim[(size_t) s];
+            const int ds = cfg.downsampling_factor[(size_t) s];
+            const int nl = cfg.num_encoder_layers[(size_t) s];
+            const int H = cfg.num_heads[(size_t) s];
+            const int qd = cfg.query_head_dim[(size_t) s];
+            const int vd = cfg.value_head_dim[(size_t) s];
+            const int pd = cfg.pos_head_dim[(size_t) s];
+            const int kernel = cfg.cnn_module_kernel[(size_t) s];
+            const auto & st = model.zap_stacks()[(size_t) s];
+
+            x = zap_downsample_by(ctx, x, ds);
+            const int T_s = (int) x->ne[1];
+            const int chunk_s = (chunk_size > 0) ? (chunk_size / ds) : -1;
+            const int valid_s = (orig_T_50 + ds - 1) / ds;
+
+            ggml_tensor * x_orig_fulldim = x;
+            ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x);
+            ggml_tensor * src_with_bypass = ggml_scale(ctx, src, st.residual_scales[0]);
+            src = ggml_scale(ctx, src, st.input_scale);
+
+            ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * cfg.num_freqs, 2 * T_s - 1);
+            ggml_set_input(basis);
+
+            ggml_tensor * attn_mask = nullptr;
+            if (chunk_s > 0 || valid_s < T_s) {
+                attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_s, T_s);
+                ggml_set_input(attn_mask);
+            }
+            ggml_tensor * valid_mask_ct = nullptr;
+            if (valid_s < T_s) {
+                valid_mask_ct = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T_s);
+                ggml_set_input(valid_mask_ct);
+            }
+            for (int l = 0; l < nl; ++l) {
+                const auto & ly = st.layers[(size_t) l];
+                ggml_tensor * src_orig = src;
+                ggml_tensor * src_pre_ff1 = src;
+                src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+                src = ggml_add(ctx, src, zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
+                                                       basis, attn_mask,
+                                                       nullptr, nullptr, nullptr, 0,
+                                                       nullptr, nullptr, nullptr, host_inputs));
+                if (ly.has_conv) {
+                    src = ggml_add(ctx, src, zap_conv_module(ctx, src, ly, d, kernel,
+                                                             nullptr, nullptr, 0,
+                                                             nullptr, nullptr, valid_mask_ct, host_inputs));
+                    src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                }
+                src = ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
+                const float bf = 100.0f * std::fabs(ly.norm_ballast_frames);
+                const float ballast = bf * ly.norm_ballast_rms * ly.norm_ballast_rms;
+                src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset, ballast, bf, nullptr, host_inputs);
+                src = ggml_clamp(ctx, src, -5.0f, 5.0f);
+                src_with_bypass = ggml_add(ctx, src_with_bypass, ggml_scale(ctx, src, st.residual_scales[(size_t) (l + 1)]));
+            }
+            ggml_tensor * proj_t = ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
+            x = ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
+            x = zap_upsample_by(ctx, x, ds);
+        }
+
+        const int od = cfg.output_downsampling_factor;
+        x = zap_downsample_by(ctx, x, od);
+        const int target_out = (orig_T_50 + od - 1) / od;
+        if ((int) x->ne[1] > target_out) {
+            x = ggml_cont(ctx, ggml_view_2d(ctx, x, x->ne[0], target_out, x->nb[1], 0));
+        }
+        ggml_tensor * out = zap_rms_norm(ctx, x, model.zap_out_norm_scale(), model.zap_out_norm_eps());
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        ZapScheduler sched(model, (size_t) max_nodes);
+        mem = sched.measure(gf, ctx);
+    } catch (...) {
+        ggml_free(ctx);
+        throw;
+    }
+
+    ggml_free(ctx);
+    return mem;
+}
+
 std::vector<float> zapformer_encode_chunk(const TinyAsrModel & model,
                                           const float * fbank_chunk,
                                           int chunk_fbank_frames,
@@ -726,8 +857,9 @@ std::vector<float> zapformer_encode_chunk(const TinyAsrModel & model,
         ggml_build_forward_expand(gf, out);
         host_outputs.push_back({ out, &result });
 
-        ZapScheduler sched(model, (size_t) max_nodes);
-        sched.run(gf, host_inputs, host_outputs);
+        ggml_backend_sched_t sched = state.ensure_scheduler(model, (size_t) max_nodes);
+        ggml_backend_t cpu_threads = model.cpu_backend() ? model.cpu_backend() : model.backend();
+        ZapScheduler::run_with_sched(sched, cpu_threads, model.n_threads(), gf, host_inputs, host_outputs);
     } catch (...) {
         ggml_free(ctx);
         throw;

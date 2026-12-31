@@ -256,6 +256,7 @@ set(PARAKEET_TINYASR_SOURCES
     src/tinyasr/tinyasr_zipformer.cpp
     src/tinyasr/tinyasr_zapformer.cpp
     src/tinyasr/tinyasr_decoder.cpp
+    src/tinyasr/tinyasr_fit.cpp
     src/tinyasr/tinyasr_engine.cpp
     src/tinyasr/tinyasr_cli.cpp
 )
@@ -1750,6 +1751,14 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_apply_backend_defs(test-tinyasr)
     parakeet_apply_ccache(test-tinyasr)
     parakeet_register_test(test-tinyasr LABEL "unit")
+
+    add_executable(test-tinyasr-fit test/tinyasr/test_tinyasr_fit.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-fit PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-fit PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-fit PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-fit)
+    parakeet_apply_ccache(test-tinyasr-fit)
+    parakeet_register_test(test-tinyasr-fit LABEL "unit")
 
     if (_qvp_moss_arms)
         add_executable(test-tinyasr-gpu test/tinyasr/test_tinyasr_gpu.cpp ${PARAKEET_TINYASR_TEST_SOURCES})

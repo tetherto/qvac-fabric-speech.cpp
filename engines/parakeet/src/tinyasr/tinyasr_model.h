@@ -1,5 +1,6 @@
 #pragma once
 
+#include "parakeet/fit.h"
 #include "parakeet/tinyasr.h"
 
 #include "ggml.h"
@@ -237,10 +238,16 @@ struct HostDecoderJoinerWeights {
 
 class TinyAsrModel {
 public:
-    TinyAsrModel(const std::string & model_path, bool use_gpu, int n_threads, const std::string & requested_backend);
+    TinyAsrModel(const std::string & model_path, bool use_gpu, int n_threads,
+                 const std::string & requested_backend, bool metadata_only = false);
     ~TinyAsrModel();
     TinyAsrModel(const TinyAsrModel &) = delete;
     TinyAsrModel & operator=(const TinyAsrModel &) = delete;
+
+    bool metadata_only() const noexcept { return metadata_only_; }
+    FitResult measure_weights() const;
+    uint64_t host_dj_bytes() const noexcept { return host_dj_bytes_; }
+    size_t gguf_meta_bytes() const noexcept { return gguf_meta_bytes_; }
 
     const ModelConfig & config() const noexcept { return cfg_; }
     const SubsamplingWeights & subsampling() const noexcept { return sub_; }
@@ -276,6 +283,10 @@ private:
 
     ggml_context * weights_ctx_ = nullptr;
     ggml_backend_buffer_t weights_buf_ = nullptr;
+    bool metadata_only_ = false;
+    uint64_t measured_weights_bytes_ = 0;
+    uint64_t host_dj_bytes_ = 0;
+    size_t gguf_meta_bytes_ = 0;
 };
 
 } // namespace parakeet::tinyasr::detail

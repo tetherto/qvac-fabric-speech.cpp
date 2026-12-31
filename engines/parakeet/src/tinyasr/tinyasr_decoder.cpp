@@ -1,11 +1,13 @@
 #include "tinyasr/tinyasr_decoder.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <unordered_map>
 
 namespace parakeet::tinyasr::detail {
 namespace {
@@ -62,16 +64,165 @@ bool split_quote_pair(const std::string & quotes, std::string & open_q, std::str
 
 } // namespace
 
-TransducerDecoder::TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step)
-    : model_(model) {
-    reset(lang_id, beam_size, max_symbols_per_step);
+void HotwordTrie::build(const ModelConfig & cfg, const std::vector<int32_t> & allowed_ids,
+                        const std::vector<std::string> & hotwords, float score_bonus) {
+    nodes.clear();
+    nodes.push_back(HotwordNode{});
+    score = (std::isfinite(score_bonus) && score_bonus > 0.0f) ? score_bonus : 0.0f;
+    if (hotwords.empty() || score <= 0.0f) return;
+
+    // Build piece -> token_id lookup over allowed emittable tokens (SentencePiece U+2581 space).
+    std::unordered_map<std::string, int32_t> piece_to_id;
+    size_t max_piece_len = 0;
+    piece_to_id.reserve(allowed_ids.size() * 2);
+    for (int32_t tid : allowed_ids) {
+        if (tid == cfg.blank_id || tid < 0 || tid >= cfg.vocab_size) continue;
+        const std::string & p = cfg.tokens[(size_t) tid];
+        if (p.empty() || (tid == 12 && p == "\"")) continue;
+        piece_to_id.emplace(p, tid);
+        if (p.size() > max_piece_len) max_piece_len = p.size();
+    }
+    if (piece_to_id.empty()) return;
+
+    auto tokenize_greedy = [&](const std::string & sp_str) -> std::vector<int32_t> {
+        std::vector<int32_t> ids;
+        size_t pos = 0;
+        while (pos < sp_str.size()) {
+            const size_t max_l = std::min(max_piece_len, sp_str.size() - pos);
+            int32_t found = -1;
+            size_t found_len = 0;
+            for (size_t l = max_l; l >= 1; --l) {
+                auto it = piece_to_id.find(sp_str.substr(pos, l));
+                if (it != piece_to_id.end()) {
+                    found = it->second;
+                    found_len = l;
+                    break;
+                }
+            }
+            if (found < 0) return {};
+            ids.push_back(found);
+            pos += found_len;
+        }
+        return ids;
+    };
+
+    auto insert_seq = [&](const std::vector<int32_t> & seq) {
+        if (seq.empty()) return;
+        int cur = 0;
+        for (int32_t tid : seq) {
+            int nxt = -1;
+            for (const auto & kv : nodes[(size_t) cur].next) {
+                if (kv.first == tid) { nxt = kv.second; break; }
+            }
+            if (nxt < 0) {
+                nxt = (int) nodes.size();
+                nodes[(size_t) cur].next.emplace_back(tid, nxt);
+                nodes.push_back(HotwordNode{});
+            }
+            cur = nxt;
+        }
+        nodes[(size_t) cur].is_end = true;
+    };
+
+    auto to_sp = [](const std::string & phrase, bool leading_space) -> std::string {
+        std::string out;
+        if (leading_space) out += "\xE2\x96\x81";
+        bool prev_space = false;
+        for (unsigned char c : phrase) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (!prev_space && !out.empty()) out += "\xE2\x96\x81";
+                prev_space = true;
+            } else {
+                out.push_back((char) c);
+                prev_space = false;
+            }
+        }
+        return out;
+    };
+
+    for (const std::string & raw : hotwords) {
+        // Trim ASCII whitespace.
+        size_t s = 0, e = raw.size();
+        while (s < e && std::isspace((unsigned char) raw[s])) ++s;
+        while (e > s && std::isspace((unsigned char) raw[e - 1])) --e;
+        if (e <= s) continue;
+        std::string clean = raw.substr(s, e - s);
+        std::string lower = clean;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return (char) std::tolower(c); });
+
+        insert_seq(tokenize_greedy(to_sp(clean, true)));
+        insert_seq(tokenize_greedy(to_sp(clean, false)));
+        if (lower != clean) {
+            insert_seq(tokenize_greedy(to_sp(lower, true)));
+            insert_seq(tokenize_greedy(to_sp(lower, false)));
+        }
+    }
 }
 
-void TransducerDecoder::reset(int lang_id, int beam_size, int max_symbols_per_step) {
+int HotwordTrie::step(int state, int32_t token_id, float & pending, float & delta) const noexcept {
+    delta = 0.0f;
+    if (empty()) return 0;
+    auto find_child = [&](int s) -> int {
+        for (const auto & kv : nodes[(size_t) s].next) {
+            if (kv.first == token_id) return kv.second;
+        }
+        return -1;
+    };
+    int nxt = find_child(state);
+    if (nxt >= 0) {
+        delta = score;
+        if (nodes[(size_t) nxt].is_end) {
+            pending = 0.0f;
+            // Stay on node if longer phrases extend it, else return to root.
+            return nodes[(size_t) nxt].next.empty() ? 0 : nxt;
+        }
+        pending += score;
+        return nxt;
+    }
+    // Failed partial match: cancel uncommitted partial prefix bonus, then retry from root.
+    delta = -pending;
+    pending = 0.0f;
+    if (state != 0) {
+        int root_nxt = find_child(0);
+        if (root_nxt >= 0) {
+            delta += score;
+            if (nodes[(size_t) root_nxt].is_end) {
+                return nodes[(size_t) root_nxt].next.empty() ? 0 : root_nxt;
+            }
+            pending = score;
+            return root_nxt;
+        }
+    }
+    return 0;
+}
+
+float HotwordTrie::lookup_bonus(int state, int32_t token_id) const noexcept {
+    if (empty()) return 0.0f;
+    for (const auto & kv : nodes[(size_t) state].next) {
+        if (kv.first == token_id) return score;
+    }
+    if (state != 0) {
+        for (const auto & kv : nodes[0].next) {
+            if (kv.first == token_id) return score;
+        }
+    }
+    return 0.0f;
+}
+
+TransducerDecoder::TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step,
+                                     const std::vector<std::string> & hotwords, float hotword_score)
+    : model_(model) {
+    reset(lang_id, beam_size, max_symbols_per_step, hotwords, hotword_score);
+}
+
+void TransducerDecoder::reset(int lang_id, int beam_size, int max_symbols_per_step,
+                              const std::vector<std::string> & hotwords, float hotword_score) {
     lang_id_ = lang_id;
     beam_size_ = std::max(1, beam_size);
     max_symbols_per_step_ = std::max(1, max_symbols_per_step);
     allowed_ids_ = model_.allowed_token_ids(lang_id_);
+    hotwords_.build(model_.config(), allowed_ids_, hotwords, hotword_score);
     global_frame_ = 0;
 
     hyps_.clear();
@@ -84,8 +235,11 @@ void TransducerDecoder::init_hypothesis(Hypothesis & hyp) const {
     const auto & dj = model_.dj();
     hyp.tokens.clear();
     hyp.frames.clear();
+    hyp.token_log_probs.clear();
     hyp.log_prob = 0.0f;
     hyp.skip_frames = 0;
+    hyp.hw_state = 0;
+    hyp.hw_pending = 0.0f;
 
     // Context starts as [-1, ..., -1, blank_id] matching Icefall stateless decoder.
     hyp.ctx.assign((size_t) cfg.context_size, -1);
@@ -221,11 +375,12 @@ void TransducerDecoder::compute_decoder_proj(Hypothesis & hyp) const {
     }
 }
 
-void TransducerDecoder::advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame) const {
+void TransducerDecoder::advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob) const {
     const auto & cfg = model_.config();
     const auto & dj = model_.dj();
     hyp.tokens.push_back(token_id);
     hyp.frames.push_back(frame);
+    hyp.token_log_probs.push_back(tok_log_prob);
 
     for (int i = 0; i + 1 < cfg.context_size; ++i) {
         hyp.ctx[(size_t) i] = hyp.ctx[(size_t) (i + 1)];
@@ -291,7 +446,9 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
     const bool tdt = cfg.is_tdt();
     Hypothesis & hyp = hyps_[0];
 
+    const size_t n_allowed = allowed_ids_.size();
     std::vector<float> h((size_t) J);
+    std::vector<float> logits(n_allowed);
     int t = hyp.skip_frames;
     hyp.skip_frames = 0;
 
@@ -303,24 +460,49 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                 h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
             }
 
-            // Argmax over allowed vocabulary IDs only.
+            // Argmax over allowed vocabulary IDs (plus optional hotword biasing),
+            // computing true log-softmax probability for emitted tokens.
             int32_t best_id = cfg.blank_id;
-            float best_val = -std::numeric_limits<float>::infinity();
-            for (int32_t tid : allowed_ids_) {
+            size_t best_idx = 0;
+            float best_score = -std::numeric_limits<float>::infinity();
+            float max_l = -std::numeric_limits<float>::infinity();
+            const bool use_hw = !hotwords_.empty();
+            for (size_t i = 0; i < n_allowed; ++i) {
+                const int32_t tid = allowed_ids_[i];
                 const float v = dj.join_out_b[(size_t) tid] +
                                 dot_f32(dj.join_out_w.data() + (size_t) tid * (size_t) J, h.data(), J);
-                if (v > best_val) {
-                    best_val = v;
+                logits[i] = v;
+                if (v > max_l) max_l = v;
+                const float biased = (use_hw && tid != cfg.blank_id)
+                                         ? (v + hotwords_.lookup_bonus(hyp.hw_state, tid))
+                                         : v;
+                if (biased > best_score) {
+                    best_score = biased;
                     best_id = tid;
+                    best_idx = i;
                 }
             }
+
+            auto token_logp = [&]() -> float {
+                double sum_exp = 0.0;
+                for (size_t i = 0; i < n_allowed; ++i) {
+                    sum_exp += std::exp((double) (logits[i] - max_l));
+                }
+                return logits[best_idx] - (max_l + (float) std::log(sum_exp));
+            };
 
             if (!tdt) {
                 if (best_id == cfg.blank_id) {
                     ++t;
                     break;
                 }
-                advance_hypothesis(hyp, best_id, global_frame_ + t);
+                const float lp = token_logp();
+                if (use_hw) {
+                    float delta = 0.0f;
+                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, delta);
+                }
+                hyp.log_prob += lp;
+                advance_hypothesis(hyp, best_id, global_frame_ + t, lp);
                 if (++emitted >= max_symbols_per_step_) {
                     ++t;
                     break;
@@ -341,7 +523,13 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                     t += std::max(1, step);
                     break;
                 }
-                advance_hypothesis(hyp, best_id, global_frame_ + t);
+                const float lp = token_logp();
+                if (use_hw) {
+                    float delta = 0.0f;
+                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, delta);
+                }
+                hyp.log_prob += lp;
+                advance_hypothesis(hyp, best_id, global_frame_ + t, lp);
                 if (step > 0) {
                     t += step;
                     break;
@@ -449,12 +637,21 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                 }
             }
 
-            // Pick top-B token indices from allowed_ids_
+            // Pick top-B token indices from allowed_ids_ (including hotword bonus for ranking).
+            const bool use_hw = !hotwords_.empty();
             std::vector<size_t> top_idx(n_allowed);
             std::iota(top_idx.begin(), top_idx.end(), 0);
             const size_t k = std::min<size_t>((size_t) B, n_allowed);
             std::partial_sort(top_idx.begin(), top_idx.begin() + (ptrdiff_t) k, top_idx.end(),
-                              [&](size_t a, size_t b) { return logits[a] > logits[b]; });
+                              [&](size_t a, size_t b) {
+                                  const float sa = logits[a] + (use_hw && allowed_ids_[a] != cfg.blank_id
+                                                                    ? hotwords_.lookup_bonus(hyp.hw_state, allowed_ids_[a])
+                                                                    : 0.0f);
+                                  const float sb = logits[b] + (use_hw && allowed_ids_[b] != cfg.blank_id
+                                                                    ? hotwords_.lookup_bonus(hyp.hw_state, allowed_ids_[b])
+                                                                    : 0.0f);
+                                  return sa > sb;
+                              });
 
             for (size_t ci = 0; ci < k; ++ci) {
                 const size_t idx = top_idx[ci];
@@ -466,8 +663,12 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                     cand.log_prob += tok_lp + (tdt ? best_blank_lp : 0.0f);
                     cand.skip_frames = tdt ? std::max(0, best_blank_step - 1) : 0;
                 } else {
-                    cand.log_prob += tok_lp + (tdt ? best_dur_lp : 0.0f);
-                    advance_hypothesis(cand, tid, global_frame_ + t);
+                    float hw_delta = 0.0f;
+                    if (use_hw) {
+                        cand.hw_state = hotwords_.step(cand.hw_state, tid, cand.hw_pending, hw_delta);
+                    }
+                    cand.log_prob += tok_lp + hw_delta + (tdt ? best_dur_lp : 0.0f);
+                    advance_hypothesis(cand, tid, global_frame_ + t, tok_lp);
                     cand.skip_frames = tdt ? std::max(0, best_dur_step - 1) : 0;
                 }
                 insert_or_merge(std::move(cand));
@@ -492,17 +693,27 @@ void TransducerDecoder::extract_result(Result & out) const {
     out.language = cfg.lang_codes[(size_t) lang_id_];
     out.encoder_frames = global_frame_;
     out.tokens.clear();
+    out.mean_log_prob = 0.0f;
     if (hyps_.empty()) {
         out.text.clear();
         return;
     }
     const Hypothesis & best = hyps_[0];
     out.tokens.reserve(best.tokens.size());
+    double lp_sum = 0.0;
+    int lp_count = 0;
     for (size_t i = 0; i < best.tokens.size(); ++i) {
         const int32_t tid = best.tokens[i];
         const int fr = best.frames[i];
-        out.tokens.push_back({ tid, cfg.tokens[(size_t) tid], fr, (double) fr * 0.04 });
+        const float lp = (i < best.token_log_probs.size()) ? best.token_log_probs[i] : 0.0f;
+        out.tokens.push_back({ tid, cfg.tokens[(size_t) tid], fr, (double) fr * 0.04, lp });
+        // Average over content tokens (exclude <eou> marker id 12).
+        if (!(tid == 12 && cfg.tokens[(size_t) tid] == "\"")) {
+            lp_sum += (double) lp;
+            ++lp_count;
+        }
     }
+    out.mean_log_prob = (lp_count > 0) ? (float) (lp_sum / (double) lp_count) : 0.0f;
     out.text = format_tokens(cfg, lang_id_, best.tokens);
 }
 

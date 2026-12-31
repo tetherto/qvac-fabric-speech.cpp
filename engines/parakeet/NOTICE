@@ -46,6 +46,16 @@ Model implementations
     the temporal-merge adaptor, the Qwen3 decoder and its byte-level BPE
     tokenizer, the prompt layout, and the transcript parser.
 
+  TelegramMessenger TinyASR (Zipformer2 and Zapformer)
+    https://huggingface.co/TelegramMessenger/TinyASR
+    The canonical model repository identifies the PyTorch training/reference
+    code and weights as Apache-2.0. The clean-room native C++17 ggml
+    implementation covers the Lhotse/Kaldi 80-bin filterbank front end, the
+    6-stack Zipformer2 and 4-stack Zapformer encoders (offline and causal
+    chunked streaming), the stateless Conv1D/Conv2/LSTM transducer decoder,
+    RNN-T and TDT joiners, greedy and modified beam search with context
+    biasing, multilingual vocabulary masking, and metadata-only memory fit.
+
 =========================================================================
 Python Dependencies
 =========================================================================
@@ -139,5 +149,8 @@ Apache-2.0 model weights
     https://huggingface.co/qvac/TranscribePsy-250M-EU-sub
     https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-gguf
     https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-coreml
+
+  TelegramMessenger TinyASR (38 multilingual Zipformer2 and Zapformer packs)
+    https://huggingface.co/TelegramMessenger/TinyASR
 
 Model weights are downloaded separately and are not distributed in this source tree.

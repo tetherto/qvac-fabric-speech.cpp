@@ -14,6 +14,7 @@ dependencies before running its converter.
 | Nemotron 3.5 ASR | `convert-nemo-to-gguf.py` with explicit `--hf-repo nvidia/nemotron-3.5-asr-streaming-0.6b` and checkpoint/output paths | Converted ASR GGUF |
 | Nemotron 3 Diarization | `engines/parakeet/scripts/download_nemotron_diarization.py` | Official pinned Q8_0 GGUF; optional source conversion is separate |
 | MOSS-Transcribe-Diarize | Download the [Hugging Face checkpoint](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize), then [convert-moss-transcribe-to-gguf.py](moss-transcribe.md#convert) | Separate MOSS GGUF, API and CLI |
+| TinyASR (Zipformer2 & Zapformer) | Download Apache-2.0 checkpoints or `.tzf.gz` packs from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), then [convert-tinyasr-to-gguf.py](tinyasr.md#convert) | Separate TinyASR GGUF, `parakeet::tinyasr` API, memory-fit preflight and `tinyasr` CLI |
 | TranscribePsy-250M-EU-sub | `engines/parakeet/scripts/download-all-models.sh transcribepsy` | Published q8_0 GGUF; on Apple, the encoder-less GGUF with its Neural Engine encoder and decoder sidecars |
 | TranscribePsy-250M-EU | Download the NeMo checkpoint, CAFE adapters and language gate, then convert all three into one GGUF | Full 25-language TDT model; `en`, `other` and `auto` routing |
 

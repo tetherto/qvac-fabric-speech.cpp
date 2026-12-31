@@ -255,6 +255,84 @@ void test_zapformer_unit_and_streaming(const std::string & path) {
     require(rs.encoder_frames > 0, "zapformer streaming_chunks frames");
 }
 
+void test_hotwords_logprobs_and_hardening(const std::string & zip_path) {
+    Options opts;
+    opts.model_path = zip_path;
+    opts.backend = "cpu";
+    opts.n_threads = 2;
+    Engine eng(opts);
+
+    const auto pcm = make_test_pcm(16000);
+
+    // Per-token log_prob and mean_log_prob must be finite and <= 0.
+    TranscribeRequest req;
+    req.language = "en";
+    req.beam_size = 2;
+    const Result r = eng.transcribe(pcm.data(), pcm.size(), 16000, req);
+    require(std::isfinite(r.mean_log_prob) && r.mean_log_prob <= 0.0f, "mean_log_prob finite <= 0");
+    for (const auto & tk : r.tokens) {
+        require(std::isfinite(tk.log_prob) && tk.log_prob <= 0.0f, "token log_prob finite <= 0");
+    }
+
+    // Hotwords context biasing should accept phrases and remain finite & deterministic.
+    TranscribeRequest hw_req = req;
+    hw_req.hotwords = { "hello", "world", "e2" };
+    hw_req.hotword_score = 2.0f;
+    const Result r_hw1 = eng.transcribe(pcm.data(), pcm.size(), 16000, hw_req);
+    const Result r_hw2 = eng.transcribe(pcm.data(), pcm.size(), 16000, hw_req);
+    require(r_hw1.text == r_hw2.text, "hotword decoding determinism");
+    require(std::isfinite(r_hw1.mean_log_prob), "hotword mean_log_prob finite");
+
+    // HotwordTrie unit behavior: advancing, committing, and backing off uncommitted partial bonus.
+    TinyAsrModel model(zip_path, false, 2, "cpu");
+    HotwordTrie trie;
+    const auto allowed = model.allowed_token_ids(0);
+    trie.build(model.config(), allowed, { "hello world" }, 1.5f);
+    require(!trie.empty(), "hotword trie built");
+    float pending = 0.0f, delta = 0.0f;
+    const int s1 = trie.step(0, 16, pending, delta); // "▁hello"
+    require(s1 > 0 && std::fabs(delta - 1.5f) < 1e-6f && std::fabs(pending - 1.5f) < 1e-6f, "trie prefix advance");
+    // Unmatched next token backs off pending bonus to 0.
+    const int s_fail = trie.step(s1, 18, pending, delta);
+    require(s_fail == 0 && std::fabs(delta - (-1.5f)) < 1e-6f && pending == 0.0f, "trie prefix backoff");
+    // Complete phrase commits bonus without leaving pending balance.
+    const int s1b = trie.step(0, 16, pending, delta);
+    (void) trie.step(s1b, 17, pending, delta); // "▁world"
+    require(std::fabs(delta - 1.5f) < 1e-6f && pending == 0.0f, "trie phrase commit");
+
+    // Stream reset() produces identical results on reused stream.
+    auto stream = eng.create_stream(req);
+    stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+    const Result s_first = stream->finalize();
+    stream->reset(req);
+    stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+    const Result s_second = stream->finalize();
+    require(s_first.text == s_second.text && s_first.encoder_frames == s_second.encoder_frames,
+            "stream reset determinism");
+
+    // Reject NaN and Inf PCM in both offline and streaming paths.
+    auto expect_throw = [](auto && fn, const std::string & msg) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception &) { threw = true; }
+        require(threw, msg);
+    };
+    std::vector<float> nan_pcm = pcm;
+    nan_pcm[100] = std::numeric_limits<float>::quiet_NaN();
+    expect_throw([&]() { (void) eng.transcribe(nan_pcm.data(), nan_pcm.size(), 16000, req); }, "reject NaN offline");
+    expect_throw([&]() { stream->accept_waveform(nan_pcm.data(), nan_pcm.size(), 16000); }, "reject NaN stream");
+
+    std::vector<float> inf_pcm = pcm;
+    inf_pcm[200] = std::numeric_limits<float>::infinity();
+    expect_throw([&]() { (void) eng.transcribe(inf_pcm.data(), inf_pcm.size(), 16000, req); }, "reject Inf offline");
+
+    // Reject invalid request parameters.
+    TranscribeRequest bad_beam = req; bad_beam.beam_size = 0;
+    expect_throw([&]() { (void) eng.transcribe(pcm.data(), pcm.size(), 16000, bad_beam); }, "reject beam_size=0");
+    TranscribeRequest bad_score = req; bad_score.hotword_score = -1.0f;
+    expect_throw([&]() { (void) eng.transcribe(pcm.data(), pcm.size(), 16000, bad_score); }, "reject negative hotword_score");
+    expect_throw([&]() { (void) eng.transcribe(pcm.data(), pcm.size(), 8000, req); }, "reject wrong sample_rate");
+}
+
 void test_error_handling_and_cli(const std::string & tmp_dir) {
     // Reject non-existent model and malformed GGUF.
     bool threw = false;
@@ -281,7 +359,8 @@ void test_error_handling_and_cli(const std::string & tmp_dir) {
     // CLI argument parsing
     const char * argv[] = {
         "tinyasr", "--model", "m.gguf", "--audio", "a.wav",
-        "--lang", "it", "--beam", "4", "--stream", "--threads", "2", "--backend", "cpu"
+        "--lang", "it", "--beam", "4", "--hotwords", "QVAC,Tether", "--hotword-score", "2.0",
+        "--stream", "--threads", "2", "--backend", "cpu"
     };
     cli::CliArgs args;
     require(cli::parse_args((int) (sizeof(argv) / sizeof(argv[0])), argv, args), "cli parse_args");
@@ -289,6 +368,8 @@ void test_error_handling_and_cli(const std::string & tmp_dir) {
     require(args.audio_path == "a.wav", "cli audio_path");
     require(args.request.language == "it", "cli lang");
     require(args.request.beam_size == 4, "cli beam");
+    require(args.request.hotwords.size() == 2 && args.request.hotwords[0] == "QVAC" && args.request.hotwords[1] == "Tether", "cli hotwords");
+    require(std::fabs(args.request.hotword_score - 2.0f) < 1e-6f, "cli hotword_score");
     require(args.stream, "cli stream");
     require(args.options.n_threads == 2, "cli threads");
     require(args.options.backend == "cpu", "cli backend");
@@ -310,6 +391,7 @@ int main() {
         test_fbank_batch_vs_stream();
         test_zipformer_unit_and_streaming(zip_path);
         test_zapformer_unit_and_streaming(zap_path);
+        test_hotwords_logprobs_and_hardening(zip_path);
         test_error_handling_and_cli(tmp.string());
 
         fs::remove_all(tmp);

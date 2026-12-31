@@ -46,6 +46,7 @@ bool write_json(const std::string & path, const Result & res) {
         << "  \"language\": \"" << json_escape(res.language) << "\",\n"
         << "  \"backend\": \"" << json_escape(res.backend) << "\",\n"
         << "  \"encoder_frames\": " << res.encoder_frames << ",\n"
+        << "  \"mean_log_prob\": " << res.mean_log_prob << ",\n"
         << "  \"fbank_ms\": " << res.fbank_ms << ",\n"
         << "  \"encode_ms\": " << res.encode_ms << ",\n"
         << "  \"decode_ms\": " << res.decode_ms << ",\n"
@@ -56,7 +57,8 @@ bool write_json(const std::string & path, const Result & res) {
             << "{\"id\": " << tk.id
             << ", \"piece\": \"" << json_escape(tk.piece) << "\""
             << ", \"frame\": " << tk.frame
-            << ", \"time_s\": " << tk.time_s << "}";
+            << ", \"time_s\": " << tk.time_s
+            << ", \"log_prob\": " << tk.log_prob << "}";
     }
     out << (res.tokens.empty() ? "]\n}\n" : "\n  ]\n}\n");
     return (bool) out;
@@ -67,6 +69,7 @@ bool write_json(const std::string & path, const Result & res) {
 void print_usage() {
     std::fprintf(stderr,
         "usage: %s --model tinyasr.gguf --audio speech.wav [--lang en] [--beam 1]\n"
+        "       [--hotwords \"term1,term2\"] [--hotword-score 1.5]\n"
         "       [--stream] [--stream-chunk-ms 320] [--tokens] [--out result.json]\n"
         "       [--threads 4] [--gpu] [--backend auto|cpu|metal|cuda|vulkan|opencl|hexagon] [--backends-dir dir]\n",
         PROGRAM);
@@ -84,6 +87,17 @@ bool parse_args(int argc, const char * const * argv, CliArgs & args) {
         else if (flag == "--lang")            args.request.language = next();
         else if (flag == "--beam")            args.request.beam_size = std::atoi(next());
         else if (flag == "--max-symbols")     args.request.max_symbols_per_step = std::atoi(next());
+        else if (flag == "--hotwords") {
+            const std::string raw = next();
+            size_t start = 0;
+            while (start <= raw.size()) {
+                size_t comma = raw.find(',', start);
+                if (comma == std::string::npos) comma = raw.size();
+                if (comma > start) args.request.hotwords.push_back(raw.substr(start, comma - start));
+                start = comma + 1;
+            }
+        }
+        else if (flag == "--hotword-score")   args.request.hotword_score = (float) std::atof(next());
         else if (flag == "--stream")          args.stream = true;
         else if (flag == "--stream-chunk-ms") args.stream_chunk_ms = std::atoi(next());
         else if (flag == "--tokens")          args.print_tokens = true;

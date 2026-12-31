@@ -109,7 +109,14 @@ a slab with zeroed trailing padding, RNN-T graph construction, long-form window 
 the batched TDT lane walk behind the Core ML decoder sidecar (driven by a
 scripted stepper), Sortformer finalization and probability thresholding, the
 streaming energy VAD, the SentencePiece detokenizer, the NeMo converter and
-the Neural Engine Core ML exporters (Python).
+the Neural Engine Core ML exporters (Python). TinyASR adds model-free unit
+coverage in `test-tinyasr` (Lhotse Fbank, synthetic Zipformer2 + LSTM and
+Zapformer + TDT + Conv2 offline/streaming equivalence, hotwords context biasing,
+log-probabilities, NaN/Inf and malformed GGUF rejection, CLI parsing),
+`test-tinyasr-fit` (metadata-only weightless memory-fit parity, workload scaling,
+saturated margins and invalid inputs), `test-converter-tinyasr` (`.tzf.gz` and
+HF `safetensors` conversion), `test-tinyasr-<backend>` (`-L gpu`), and
+`test-tinyasr-parity` (`-L fixture`, driven by `scripts/dump-tinyasr-reference.py`).
 
 `test-transcribepsy` (`-L fixture`) runs when
 `models/transcribepsy-250m-eu-sub.gguf` is staged

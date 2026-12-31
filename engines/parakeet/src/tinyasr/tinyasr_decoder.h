@@ -12,19 +12,40 @@ namespace parakeet::tinyasr::detail {
 struct Hypothesis {
     std::vector<int32_t> tokens;
     std::vector<int> frames;
+    std::vector<float> token_log_probs;
     std::vector<int32_t> ctx; // length = context_size
     std::vector<float> lstm_h;
     std::vector<float> lstm_c;
     std::vector<float> dec_proj; // [joiner_dim]
     float log_prob = 0.0f;
     int skip_frames = 0; // TDT remaining frame skip across frames/chunks
+    int hw_state = 0;    // active node in hotword prefix trie
+    float hw_pending = 0.0f; // uncommitted partial hotword score
+};
+
+struct HotwordNode {
+    std::vector<std::pair<int32_t, int>> next;
+    bool is_end = false;
+};
+
+struct HotwordTrie {
+    std::vector<HotwordNode> nodes;
+    float score = 0.0f;
+
+    bool empty() const noexcept { return nodes.size() <= 1 || score == 0.0f; }
+    void build(const ModelConfig & cfg, const std::vector<int32_t> & allowed_ids,
+               const std::vector<std::string> & hotwords, float score_bonus);
+    int step(int state, int32_t token_id, float & pending, float & delta) const noexcept;
+    float lookup_bonus(int state, int32_t token_id) const noexcept;
 };
 
 class TransducerDecoder {
 public:
-    TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step);
+    TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step,
+                      const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f);
 
-    void reset(int lang_id, int beam_size, int max_symbols_per_step);
+    void reset(int lang_id, int beam_size, int max_symbols_per_step,
+               const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f);
 
     // Feed encoded frames: enc_out is row-major [n_frames, encoder_out_dim].
     void decode_frames(const float * enc_out, int n_frames);
@@ -40,7 +61,7 @@ public:
 private:
     void init_hypothesis(Hypothesis & hyp) const;
     void compute_decoder_proj(Hypothesis & hyp) const;
-    void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame) const;
+    void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob) const;
     void project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const;
     void decode_greedy(const std::vector<float> & enc_proj, int n_frames);
     void decode_beam(const std::vector<float> & enc_proj, int n_frames);
@@ -50,6 +71,7 @@ private:
     int beam_size_ = 1;
     int max_symbols_per_step_ = 10;
     std::vector<int32_t> allowed_ids_;
+    HotwordTrie hotwords_;
     std::vector<Hypothesis> hyps_;
     int global_frame_ = 0;
 };

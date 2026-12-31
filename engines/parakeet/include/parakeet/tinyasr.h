@@ -1,9 +1,10 @@
 #pragma once
 
-// Clean-room MIT ggml runtime for TelegramMessenger/TinyASR checkpoints
+// Clean-room Apache-2.0 ggml runtime for TelegramMessenger/TinyASR checkpoints
 // (Apache-2.0): supports both Icefall Zipformer2 and Zapformer (Zipformer 3)
 // architectures, RNN-T and TDT joiners, optional Conv2 / LSTM decoder branches,
-// multilingual vocabulary masking, and offline + causal streaming inference.
+// multilingual vocabulary masking, context biasing (hotwords), and offline +
+// causal streaming inference.
 
 #include "parakeet/export.h"
 
@@ -42,6 +43,11 @@ struct TranscribeRequest {
     // When true in Engine::transcribe(), runs causal chunked streaming over the
     // full audio instead of full-context offline encoding.
     bool streaming_chunks = false;
+    // Optional context-biasing phrases (hotwords) boosted during decoding.
+    // At most 512 entries, each up to 128 bytes.
+    std::vector<std::string> hotwords;
+    // Per-token context-biasing bonus applied to matching hotword sequences.
+    float hotword_score = 1.5f;
 };
 
 struct TokenSpan {
@@ -49,6 +55,7 @@ struct TokenSpan {
     std::string piece;
     int frame = 0;       // 25 Hz encoder frame index
     double time_s = 0.0; // frame * 0.04
+    float log_prob = 0.0f;
 };
 
 struct Result {
@@ -57,6 +64,7 @@ struct Result {
     std::vector<TokenSpan> tokens;
     bool cancelled = false;
     int encoder_frames = 0;
+    float mean_log_prob = 0.0f;
     double fbank_ms = 0.0;
     double encode_ms = 0.0;
     double decode_ms = 0.0;

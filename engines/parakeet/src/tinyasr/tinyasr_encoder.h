@@ -32,15 +32,70 @@ struct ZapformerLayerCache {
     int64_t conv_wm_frames = 0;
 };
 
+struct EncoderMemory {
+    uint64_t device_bytes = 0;
+    uint64_t host_compute_bytes = 0;
+    uint64_t host_bytes = 0;
+    uint64_t cpu_work_bytes = 0;
+};
+
 struct EncoderStreamState {
     int processed_50hz_frames = 0;
     // ConvNeXt left padding: [19, pad_h, 128] where pad_h = 3 (Zipformer) or 6 (Zapformer).
     std::vector<float> convnext_cache;
     std::vector<ZipformerLayerCache> zip_layers;
     std::vector<ZapformerLayerCache> zap_layers;
+    // Persistent scheduler reused across streaming chunks so GPU/Metal backends
+    // avoid per-chunk scheduler creation and buffer pool teardown.
+    ggml_backend_sched_t sched = nullptr;
+    size_t sched_max_nodes = 0;
+
+    EncoderStreamState() = default;
+    ~EncoderStreamState() { release_scheduler(); }
+    EncoderStreamState(const EncoderStreamState &) = delete;
+    EncoderStreamState & operator=(const EncoderStreamState &) = delete;
+    EncoderStreamState(EncoderStreamState && other) noexcept
+        : processed_50hz_frames(other.processed_50hz_frames),
+          convnext_cache(std::move(other.convnext_cache)),
+          zip_layers(std::move(other.zip_layers)),
+          zap_layers(std::move(other.zap_layers)),
+          sched(other.sched),
+          sched_max_nodes(other.sched_max_nodes) {
+        other.sched = nullptr;
+        other.sched_max_nodes = 0;
+    }
+    EncoderStreamState & operator=(EncoderStreamState && other) noexcept {
+        if (this != &other) {
+            release_scheduler();
+            processed_50hz_frames = other.processed_50hz_frames;
+            convnext_cache = std::move(other.convnext_cache);
+            zip_layers = std::move(other.zip_layers);
+            zap_layers = std::move(other.zap_layers);
+            sched = other.sched;
+            sched_max_nodes = other.sched_max_nodes;
+            other.sched = nullptr;
+            other.sched_max_nodes = 0;
+        }
+        return *this;
+    }
+
+    void release_scheduler() noexcept {
+        if (sched) {
+            ggml_backend_sched_free(sched);
+            sched = nullptr;
+            sched_max_nodes = 0;
+        }
+    }
+
+    ggml_backend_sched_t ensure_scheduler(const TinyAsrModel & model, size_t max_nodes);
 
     void init(const TinyAsrModel & model);
 };
+
+uint64_t stream_state_host_bytes(const TinyAsrModel & model);
+
+EncoderMemory zipformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size = -1);
+EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size = -1);
 
 // Offline full-context encoder forward (Zipformer2 or Zapformer).
 // fbank: row-major [n_frames, 80] (n_frames >= 9).

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -19,12 +20,53 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr int MAX_THREADS = 1024;
+constexpr int MAX_BEAM_SIZE = 32;
+constexpr int MAX_SYMBOLS_PER_STEP = 64;
+constexpr size_t MAX_HOTWORDS = 512;
+constexpr size_t MAX_HOTWORD_BYTES = 128;
+
 double elapsed_ms(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
 [[noreturn]] void fail(const std::string & msg) {
     throw std::runtime_error("tinyasr: " + msg);
+}
+
+void validate_options(const Options & options) {
+    if (options.model_path.empty()) fail("model_path is required");
+    if (options.n_threads < 1 || options.n_threads > MAX_THREADS) {
+        fail("n_threads must be between 1 and " + std::to_string(MAX_THREADS));
+    }
+}
+
+void validate_request(const TranscribeRequest & request) {
+    if (request.beam_size < 1 || request.beam_size > MAX_BEAM_SIZE) {
+        fail("beam_size must be between 1 and " + std::to_string(MAX_BEAM_SIZE));
+    }
+    if (request.max_symbols_per_step < 1 || request.max_symbols_per_step > MAX_SYMBOLS_PER_STEP) {
+        fail("max_symbols_per_step must be between 1 and " + std::to_string(MAX_SYMBOLS_PER_STEP));
+    }
+    if (!std::isfinite(request.hotword_score) || request.hotword_score < 0.0f) {
+        fail("hotword_score must be a finite non-negative number");
+    }
+    if (request.hotwords.size() > MAX_HOTWORDS) {
+        fail("hotwords exceeds limit of " + std::to_string(MAX_HOTWORDS));
+    }
+    for (const std::string & hw : request.hotwords) {
+        if (hw.size() > MAX_HOTWORD_BYTES) {
+            fail("hotword entry exceeds limit of " + std::to_string(MAX_HOTWORD_BYTES) + " bytes");
+        }
+    }
+}
+
+void validate_pcm(const float * pcm, size_t samples) {
+    for (size_t i = 0; i < samples; ++i) {
+        if (!std::isfinite(pcm[i])) {
+            fail("audio contains non-finite sample (NaN or Inf)");
+        }
+    }
 }
 
 } // namespace
@@ -37,9 +79,7 @@ struct Engine::Impl {
     std::mutex mutex;
 
     void load() {
-        if (options.model_path.empty()) {
-            fail("model_path is required");
-        }
+        validate_options(options);
         if (!options.backends_dir.empty()) {
             ::parakeet::set_backends_directory(options.backends_dir);
         }
@@ -71,10 +111,10 @@ struct Stream::Impl {
     Impl(Engine::Impl * eng, const TranscribeRequest & req)
         : engine(eng),
           lang_id(eng->model->resolve_language(req.language)),
-          beam_size(std::max(1, req.beam_size)),
-          max_symbols_per_step(std::max(1, req.max_symbols_per_step)),
+          beam_size(req.beam_size),
+          max_symbols_per_step(req.max_symbols_per_step),
           fbank_stream(*eng->fbank),
-          decoder(*eng->model, lang_id, beam_size, max_symbols_per_step) {
+          decoder(*eng->model, lang_id, beam_size, max_symbols_per_step, req.hotwords, req.hotword_score) {
         enc_state.init(*eng->model);
     }
 
@@ -186,6 +226,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
         fail("audio sample rate must match " + std::to_string(impl_->engine->model->config().sample_rate) + " Hz");
     }
     if (!pcm || samples == 0) return;
+    validate_pcm(pcm, samples);
 
     const auto t0 = Clock::now();
     const int n_new = impl_->fbank_stream.push(pcm, samples, impl_->pending_fbank);
@@ -227,12 +268,14 @@ Result Stream::finalize(float tail_silence_s) {
 
 void Stream::reset(const TranscribeRequest & request) {
     if (!impl_) fail("stream moved from");
+    validate_request(request);
     impl_->lang_id = impl_->engine->model->resolve_language(request.language);
-    impl_->beam_size = std::max(1, request.beam_size);
-    impl_->max_symbols_per_step = std::max(1, request.max_symbols_per_step);
+    impl_->beam_size = request.beam_size;
+    impl_->max_symbols_per_step = request.max_symbols_per_step;
     impl_->fbank_stream.reset();
     impl_->enc_state.init(*impl_->engine->model);
-    impl_->decoder.reset(impl_->lang_id, impl_->beam_size, impl_->max_symbols_per_step);
+    impl_->decoder.reset(impl_->lang_id, impl_->beam_size, impl_->max_symbols_per_step,
+                         request.hotwords, request.hotword_score);
     impl_->pending_fbank.clear();
     impl_->pending_frames = 0;
     impl_->fbank_ms = 0.0;
@@ -248,12 +291,14 @@ Engine::Engine(const Options & options) : impl_(std::make_unique<Impl>()) {
 Engine::~Engine() = default;
 
 Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, const TranscribeRequest & request) {
+    validate_request(request);
     if (sample_rate != impl_->model->config().sample_rate) {
         fail("audio must be sampled at " + std::to_string(impl_->model->config().sample_rate) + " Hz");
     }
     if (!pcm || samples == 0) {
         fail("audio must not be empty");
     }
+    validate_pcm(pcm, samples);
 
     impl_->cancel_requested.store(false);
     const int lang_id = impl_->model->resolve_language(request.language);
@@ -301,7 +346,8 @@ Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, co
     }
 
     const auto t_dec = Clock::now();
-    detail::TransducerDecoder dec(*impl_->model, lang_id, request.beam_size, request.max_symbols_per_step);
+    detail::TransducerDecoder dec(*impl_->model, lang_id, request.beam_size, request.max_symbols_per_step,
+                                  request.hotwords, request.hotword_score);
     dec.decode_frames(enc_out.data(), out_frames);
     dec.extract_result(res);
     res.decode_ms = elapsed_ms(t_dec);
@@ -310,6 +356,7 @@ Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, co
 }
 
 std::unique_ptr<Stream> Engine::create_stream(const TranscribeRequest & request) {
+    validate_request(request);
     return std::unique_ptr<Stream>(new Stream(std::make_unique<Stream::Impl>(impl_.get(), request)));
 }
 

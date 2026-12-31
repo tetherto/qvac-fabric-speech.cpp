@@ -93,6 +93,22 @@ build-parakeet/parakeet \
 Both capture 16 kHz mono through miniaudio, accept independent streaming and
 backend options, and finalize tail audio on Ctrl-C.
 
+## TinyASR CLI (`tinyasr`)
+
+Standalone executable (and `parakeet_tinyasr_cli_main()` C entry) for converted
+TinyASR Zipformer2 and Zapformer GGUF packs; see [tinyasr.md](tinyasr.md):
+
+```bash
+build-parakeet/tinyasr \
+  --model tinyasr-en-es-it-pt.q8_0.gguf \
+  --audio engines/parakeet/test/samples/jfk.wav \
+  --lang en --beam 4 --hotwords "QVAC,Tether" --backend metal --out result.json
+
+# Causal chunked streaming
+build-parakeet/tinyasr \
+  --model tinyasr-ja.q8_0.gguf --audio speech-ja.wav --lang ja --stream --stream-chunk-ms 320
+```
+
 ## Memory-fit preflight (`parakeet-fit-params`)
 
 `parakeet-fit-params` projects whether a model fits the device memory

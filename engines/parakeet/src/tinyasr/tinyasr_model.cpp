@@ -1,6 +1,7 @@
 #include "tinyasr/tinyasr_model.h"
 
 #include "backend_util.h"
+#include "fit_util.h"
 #include "parakeet_ctc.h"
 
 #include "gguf.h"
@@ -230,8 +231,8 @@ int ModelConfig::total_layers() const noexcept {
 }
 
 TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_threads,
-                           const std::string & requested_backend)
-    : n_threads_(std::max(1, n_threads)) {
+                           const std::string & requested_backend, bool metadata_only)
+    : n_threads_(std::max(1, n_threads)), metadata_only_(metadata_only) {
     gguf_init_params gparams = { /*no_alloc=*/true, &weights_ctx_ };
     gguf_context * gf = gguf_init_from_file(model_path.c_str(), gparams);
     if (!gf || !weights_ctx_) {
@@ -244,6 +245,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
     };
 
     try {
+        gguf_meta_bytes_ = gguf_get_meta_size(gf);
         const std::string general_arch = get_str(gf, "general.architecture");
         if (general_arch != "tinyasr") {
             fail("unexpected general.architecture '" + general_arch + "' (expected 'tinyasr')");
@@ -278,7 +280,9 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
         cfg_.pos_head_dim        = get_int_array(gf, "tinyasr.pos_head_dim");
         cfg_.cnn_module_kernel   = get_int_array(gf, "tinyasr.cnn_module_kernel");
 
-        if (cfg_.n_stacks <= 0 ||
+        if (cfg_.n_stacks <= 0 || cfg_.n_stacks > 16 ||
+            cfg_.sample_rate <= 0 || cfg_.n_mels <= 0 || cfg_.n_mels > 512 ||
+            cfg_.output_downsampling_factor <= 0 || cfg_.chunk_frames <= 0 || cfg_.left_context_frames <= 0 ||
             (int) cfg_.num_encoder_layers.size() != cfg_.n_stacks ||
             (int) cfg_.downsampling_factor.size() != cfg_.n_stacks ||
             (int) cfg_.encoder_dim.size() != cfg_.n_stacks ||
@@ -288,7 +292,16 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
             (int) cfg_.value_head_dim.size() != cfg_.n_stacks ||
             (int) cfg_.pos_head_dim.size() != cfg_.n_stacks ||
             (int) cfg_.cnn_module_kernel.size() != cfg_.n_stacks) {
-            fail("inconsistent per-stack metadata arrays");
+            fail("inconsistent or out-of-range per-stack metadata arrays");
+        }
+        for (int s = 0; s < cfg_.n_stacks; ++s) {
+            if (cfg_.num_encoder_layers[(size_t) s] <= 0 || cfg_.downsampling_factor[(size_t) s] <= 0 ||
+                cfg_.encoder_dim[(size_t) s] <= 0 || cfg_.feedforward_dim[(size_t) s] <= 0 ||
+                cfg_.num_heads[(size_t) s] <= 0 || cfg_.query_head_dim[(size_t) s] <= 0 ||
+                cfg_.value_head_dim[(size_t) s] <= 0 || cfg_.pos_head_dim[(size_t) s] <= 0 ||
+                cfg_.cnn_module_kernel[(size_t) s] < 0) {
+                fail("invalid non-positive stack parameter in stack " + std::to_string(s));
+            }
         }
 
         cfg_.vocab_size = (int) get_u32(gf, "tinyasr.vocab_size");
@@ -297,6 +310,11 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
         cfg_.joiner_dim = (int) get_u32(gf, "tinyasr.joiner_dim");
         cfg_.encoder_out_dim = (int) get_u32(gf, "tinyasr.encoder_out_dim");
         cfg_.context_size = (int) get_u32_or(gf, "tinyasr.context_size", 2);
+        if (cfg_.vocab_size <= 0 || cfg_.blank_id < 0 || cfg_.blank_id >= cfg_.vocab_size ||
+            cfg_.decoder_dim <= 0 || cfg_.joiner_dim <= 0 || cfg_.encoder_out_dim <= 0 ||
+            cfg_.context_size <= 0 || cfg_.context_size > 16) {
+            fail("invalid decoder/joiner/vocab dimensions in GGUF metadata");
+        }
         cfg_.dec_conv2_k = (int) get_u32_or(gf, "tinyasr.dec_conv2_k", 0);
         cfg_.dec_lstm_hidden = (int) get_u32_or(gf, "tinyasr.dec_lstm_hidden", 0);
         cfg_.num_durations = (int) get_u32_or(gf, "tinyasr.num_durations", 0);
@@ -351,47 +369,80 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
             }
         }
 
-        // Allocate all GGUF tensors on the selected backend's weight buffer.
+        // Measure or allocate all GGUF tensors on the selected backend's weight buffer.
         ggml_backend_buffer_type_t buft = ::parakeet::weight_buffer_type(backend_);
-        weights_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(weights_ctx_, buft);
-        if (!weights_buf_) {
-            fail("failed to allocate weight buffer on backend " + backend_name_);
-        }
-        ggml_backend_buffer_set_usage(weights_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        measured_weights_bytes_ = ggml_backend_alloc_ctx_tensors_from_buft_size(weights_ctx_, buft);
 
-        // Stream tensor bytes from GGUF file onto backend buffer.
-        std::ifstream fh(model_path, std::ios::binary);
-        if (!fh) {
-            fail("cannot reopen GGUF file for tensor upload: " + model_path);
+        std::ifstream fh;
+        if (metadata_only_) {
+            weights_buf_ = ggml_backend_buft_alloc_buffer(buft, 0);
+            if (!weights_buf_) {
+                fail("weight measurement buffer failed on backend " + backend_name_);
+            }
+            ggml_backend_buffer_set_usage(weights_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (ggml_tensor * t = ggml_get_first_tensor(weights_ctx_); t; t = ggml_get_next_tensor(weights_ctx_, t)) {
+                t->buffer = weights_buf_;
+                t->data = reinterpret_cast<void *>(uintptr_t(1));
+            }
+        } else {
+            weights_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(weights_ctx_, buft);
+            if (!weights_buf_) {
+                fail("failed to allocate weight buffer on backend " + backend_name_);
+            }
+            ggml_backend_buffer_set_usage(weights_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            // Stream tensor bytes from GGUF file onto backend buffer.
+            fh.open(model_path, std::ios::binary);
+            if (!fh) {
+                fail("cannot reopen GGUF file for tensor upload: " + model_path);
+            }
+            const bool is_host = ggml_backend_buffer_is_host(weights_buf_);
+            std::vector<uint8_t> scratch;
+            for (ggml_tensor * t = ggml_get_first_tensor(weights_ctx_); t; t = ggml_get_next_tensor(weights_ctx_, t)) {
+                const char * name = ggml_get_name(t);
+                const int64_t tid = gguf_find_tensor(gf, name);
+                if (tid < 0) fail(std::string("tensor missing from GGUF table: ") + name);
+                const size_t nbytes = ggml_nbytes(t);
+                if (gguf_get_tensor_size(gf, tid) != nbytes) {
+                    fail(std::string("tensor byte size mismatch for: ") + name);
+                }
+                const size_t offset = gguf_get_data_offset(gf) + gguf_get_tensor_offset(gf, tid);
+                if (!fh.seekg((std::streamoff) offset)) {
+                    fail(std::string("cannot seek to tensor: ") + name);
+                }
+                if (is_host) {
+                    if (nbytes > 0 && !fh.read(static_cast<char *>(t->data), (std::streamsize) nbytes)) {
+                        fail(std::string("short read on tensor: ") + name);
+                    }
+                } else {
+                    scratch.resize(nbytes);
+                    if (nbytes > 0 && !fh.read(reinterpret_cast<char *>(scratch.data()), (std::streamsize) nbytes)) {
+                        fail(std::string("short read on tensor: ") + name);
+                    }
+                    if (nbytes > 0) {
+                        ggml_backend_tensor_set(t, scratch.data(), 0, nbytes);
+                    }
+                }
+            }
         }
-        const bool is_host = ggml_backend_buffer_is_host(weights_buf_);
-        std::vector<uint8_t> scratch;
-        for (ggml_tensor * t = ggml_get_first_tensor(weights_ctx_); t; t = ggml_get_next_tensor(weights_ctx_, t)) {
-            const char * name = ggml_get_name(t);
-            const int64_t tid = gguf_find_tensor(gf, name);
-            if (tid < 0) fail(std::string("tensor missing from GGUF table: ") + name);
-            const size_t nbytes = ggml_nbytes(t);
-            if (gguf_get_tensor_size(gf, tid) != nbytes) {
-                fail(std::string("tensor byte size mismatch for: ") + name);
+
+        auto load_f32_or_dummy = [&](const std::string & name, const ggml_tensor * t) -> std::vector<float> {
+            const int64_t nelem = ggml_nelements(t);
+            if (metadata_only_) {
+                return std::vector<float>((size_t) nelem, 0.0f);
             }
-            const size_t offset = gguf_get_data_offset(gf) + gguf_get_tensor_offset(gf, tid);
-            if (!fh.seekg((std::streamoff) offset)) {
-                fail(std::string("cannot seek to tensor: ") + name);
+            return read_tensor_f32(fh, gf, name, t);
+        };
+        auto load_scalar_or_dummy = [&](const std::string & name, const ggml_tensor * t, float def = 1.0f) -> float {
+            if (metadata_only_) {
+                if (ggml_nelements(t) <= 0) fail("empty scalar tensor: " + name);
+                return def;
             }
-            if (is_host) {
-                if (nbytes > 0 && !fh.read(static_cast<char *>(t->data), (std::streamsize) nbytes)) {
-                    fail(std::string("short read on tensor: ") + name);
-                }
-            } else {
-                scratch.resize(nbytes);
-                if (nbytes > 0 && !fh.read(reinterpret_cast<char *>(scratch.data()), (std::streamsize) nbytes)) {
-                    fail(std::string("short read on tensor: ") + name);
-                }
-                if (nbytes > 0) {
-                    ggml_backend_tensor_set(t, scratch.data(), 0, nbytes);
-                }
-            }
-        }
+            return read_scalar_f32(fh, gf, name, t);
+        };
+        auto account_dj = [&](const ggml_tensor * t) {
+            host_dj_bytes_ = fitutil::sat_add(host_dj_bytes_, fitutil::sat_mul((uint64_t) ggml_nelements(t), sizeof(float)));
+        };
 
         // Bind subsampling tensors.
         sub_.conv0_w = req_tensor(weights_ctx_, "enc_emb.conv0.weight");
@@ -412,7 +463,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
         if (cfg_.arch == Arch::Zipformer) {
             sub_.norm_bias = req_tensor(weights_ctx_, "enc_emb.norm.bias");
             ggml_tensor * ls = req_tensor(weights_ctx_, "enc_emb.norm.log_scale");
-            sub_.norm_scale = std::exp(read_scalar_f32(fh, gf, "enc_emb.norm.log_scale", ls));
+            sub_.norm_scale = std::exp(load_scalar_or_dummy("enc_emb.norm.log_scale", ls, 0.0f));
 
             zip_stacks_.resize((size_t) cfg_.n_stacks);
             for (int s = 0; s < cfg_.n_stacks; ++s) {
@@ -420,7 +471,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                 if (cfg_.downsampling_factor[(size_t) s] > 1) {
                     const std::string ds_name = "enc.s" + std::to_string(s) + ".ds.bias";
                     st.ds_bias = req_tensor(weights_ctx_, ds_name);
-                    st.ds_weights_host = softmax_vec(read_tensor_f32(fh, gf, ds_name, st.ds_bias));
+                    st.ds_weights_host = softmax_vec(load_f32_or_dummy(ds_name, st.ds_bias));
                     st.comb_scale = req_tensor(weights_ctx_, "enc.s" + std::to_string(s) + ".comb.scale");
                 }
                 const int nl = cfg_.num_encoder_layers[(size_t) s];
@@ -464,7 +515,8 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                         cw.dw_k_w = req_tensor(weights_ctx_, cp + ".dw_k.weight");
                         cw.dw_k_b = req_tensor(weights_ctx_, cp + ".dw_k.bias");
                         cw.dw_s   = req_tensor(weights_ctx_, cp + ".dw_s");
-                        cw.dw_s_host = read_tensor_f32(fh, gf, cp + ".dw_s", cw.dw_s);
+                        cw.dw_s_host = load_f32_or_dummy(cp + ".dw_s", cw.dw_s);
+                        account_dj(cw.dw_s);
                         cw.out_w  = req_tensor(weights_ctx_, cp + ".out.weight");
                         cw.out_b  = req_tensor(weights_ctx_, cp + ".out.bias");
                     };
@@ -473,13 +525,13 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
 
                     ly.norm_bias = req_tensor(weights_ctx_, p + ".norm.bias");
                     ggml_tensor * nls = req_tensor(weights_ctx_, p + ".norm.log_scale");
-                    ly.norm_scale = std::exp(read_scalar_f32(fh, gf, p + ".norm.log_scale", nls));
+                    ly.norm_scale = std::exp(load_scalar_or_dummy(p + ".norm.log_scale", nls, 0.0f));
                     ly.byp_mid = req_tensor(weights_ctx_, p + ".byp_mid");
                     ly.byp = req_tensor(weights_ctx_, p + ".byp");
                 }
             }
             ggml_tensor * out_ds = req_tensor(weights_ctx_, "enc.out_ds.bias");
-            zip_out_ds_weights_ = softmax_vec(read_tensor_f32(fh, gf, "enc.out_ds.bias", out_ds));
+            zip_out_ds_weights_ = softmax_vec(load_f32_or_dummy("enc.out_ds.bias", out_ds));
         } else {
             zap_stacks_.resize((size_t) cfg_.n_stacks);
             for (int s = 0; s < cfg_.n_stacks; ++s) {
@@ -487,9 +539,9 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                 const std::string sp = "enc.s" + std::to_string(s);
                 st.proj_w = req_tensor(weights_ctx_, sp + ".proj.weight");
                 ggml_tensor * rs = req_tensor(weights_ctx_, sp + ".res_scales");
-                st.residual_scales = read_tensor_f32(fh, gf, sp + ".res_scales", rs);
+                st.residual_scales = load_f32_or_dummy(sp + ".res_scales", rs);
                 ggml_tensor * is = req_tensor(weights_ctx_, sp + ".in_scale");
-                st.input_scale = read_scalar_f32(fh, gf, sp + ".in_scale", is);
+                st.input_scale = load_scalar_or_dummy(sp + ".in_scale", is, 1.0f);
 
                 const int nl = cfg_.num_encoder_layers[(size_t) s];
                 if ((int) st.residual_scales.size() != nl + 1) {
@@ -505,10 +557,10 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                     ly.ff1_out_w = req_tensor(weights_ctx_, p + ".ff1.out.weight");
                     ly.ff1_out_b = req_tensor(weights_ctx_, p + ".ff1.out.bias");
 
-                    ly.sa_norm_scale = read_scalar_f32(fh, gf, p + ".sa.norm.scale",
-                                                       req_tensor(weights_ctx_, p + ".sa.norm.scale"));
-                    ly.sa_norm_eps   = read_scalar_f32(fh, gf, p + ".sa.norm.eps",
-                                                       req_tensor(weights_ctx_, p + ".sa.norm.eps"));
+                    ly.sa_norm_scale = load_scalar_or_dummy(p + ".sa.norm.scale",
+                                                            req_tensor(weights_ctx_, p + ".sa.norm.scale"), 1.0f);
+                    ly.sa_norm_eps   = load_scalar_or_dummy(p + ".sa.norm.eps",
+                                                            req_tensor(weights_ctx_, p + ".sa.norm.eps"), 0.1f);
                     ly.sa_qkp_w  = req_tensor(weights_ctx_, p + ".sa.qkp.weight");
                     ly.sa_qkp_b  = req_tensor(weights_ctx_, p + ".sa.qkp.bias");
                     ly.sa_rpos_w = req_tensor(weights_ctx_, p + ".sa.rpos.weight");
@@ -533,65 +585,71 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                         ly.ff2_out_b = req_tensor(weights_ctx_, p + ".ff2.out.bias");
                     }
 
-                    ly.norm_scale          = read_scalar_f32(fh, gf, p + ".norm.scale",
-                                                             req_tensor(weights_ctx_, p + ".norm.scale"));
-                    ly.norm_offset         = read_scalar_f32(fh, gf, p + ".norm.offset",
-                                                             req_tensor(weights_ctx_, p + ".norm.offset"));
-                    ly.norm_ballast_rms    = read_scalar_f32(fh, gf, p + ".norm.b_rms",
-                                                             req_tensor(weights_ctx_, p + ".norm.b_rms"));
-                    ly.norm_ballast_frames = read_scalar_f32(fh, gf, p + ".norm.b_frm",
-                                                             req_tensor(weights_ctx_, p + ".norm.b_frm"));
+                    ly.norm_scale          = load_scalar_or_dummy(p + ".norm.scale",
+                                                                  req_tensor(weights_ctx_, p + ".norm.scale"), 0.5f);
+                    ly.norm_offset         = load_scalar_or_dummy(p + ".norm.offset",
+                                                                  req_tensor(weights_ctx_, p + ".norm.offset"), 0.0f);
+                    ly.norm_ballast_rms    = load_scalar_or_dummy(p + ".norm.b_rms",
+                                                                  req_tensor(weights_ctx_, p + ".norm.b_rms"), 0.1f);
+                    ly.norm_ballast_frames = load_scalar_or_dummy(p + ".norm.b_frm",
+                                                                  req_tensor(weights_ctx_, p + ".norm.b_frm"), 0.05f);
                 }
             }
-            zap_out_norm_scale_ = read_scalar_f32(fh, gf, "enc.out_norm.scale",
-                                                  req_tensor(weights_ctx_, "enc.out_norm.scale"));
-            zap_out_norm_eps_   = read_scalar_f32(fh, gf, "enc.out_norm.eps",
-                                                  req_tensor(weights_ctx_, "enc.out_norm.eps"));
+            zap_out_norm_scale_ = load_scalar_or_dummy("enc.out_norm.scale",
+                                                       req_tensor(weights_ctx_, "enc.out_norm.scale"), 1.0f);
+            zap_out_norm_eps_   = load_scalar_or_dummy("enc.out_norm.eps",
+                                                       req_tensor(weights_ctx_, "enc.out_norm.eps"), 0.1f);
         }
 
-        // Load host-side F32 decoder, joiner, and language embedding weights.
-        dj_.emb = read_tensor_f32(fh, gf, "dec.emb.weight", req_tensor(weights_ctx_, "dec.emb.weight"));
+        // Load or measure host-side F32 decoder, joiner, and language embedding weights.
+        auto load_dj = [&](const std::string & name, const ggml_tensor * t) -> std::vector<float> {
+            account_dj(t);
+            if (metadata_only_) return {};
+            return read_tensor_f32(fh, gf, name, t);
+        };
+        dj_.emb = load_dj("dec.emb.weight", req_tensor(weights_ctx_, "dec.emb.weight"));
         if (ggml_tensor * dc = opt_tensor(weights_ctx_, "dec.conv.weight")) {
             dj_.conv_k1 = (int) dc->ne[0];
-            dj_.conv_w = read_tensor_f32(fh, gf, "dec.conv.weight", dc);
+            dj_.conv_w = load_dj("dec.conv.weight", dc);
         }
         if (cfg_.dec_conv2_k > 1) {
             dj_.conv2_k  = cfg_.dec_conv2_k;
-            dj_.c2_dw_w  = read_tensor_f32(fh, gf, "dec.c2.dw.weight", req_tensor(weights_ctx_, "dec.c2.dw.weight"));
-            dj_.c2_dw_b  = read_tensor_f32(fh, gf, "dec.c2.dw.bias",   req_tensor(weights_ctx_, "dec.c2.dw.bias"));
-            dj_.c2_in_w  = read_tensor_f32(fh, gf, "dec.c2.in.weight", req_tensor(weights_ctx_, "dec.c2.in.weight"));
-            dj_.c2_in_b  = read_tensor_f32(fh, gf, "dec.c2.in.bias",   req_tensor(weights_ctx_, "dec.c2.in.bias"));
-            dj_.c2_out_w = read_tensor_f32(fh, gf, "dec.c2.out.weight",req_tensor(weights_ctx_, "dec.c2.out.weight"));
-            dj_.c2_gate  = read_scalar_f32(fh, gf, "dec.c2.gate",      req_tensor(weights_ctx_, "dec.c2.gate"));
+            dj_.c2_dw_w  = load_dj("dec.c2.dw.weight", req_tensor(weights_ctx_, "dec.c2.dw.weight"));
+            dj_.c2_dw_b  = load_dj("dec.c2.dw.bias",   req_tensor(weights_ctx_, "dec.c2.dw.bias"));
+            dj_.c2_in_w  = load_dj("dec.c2.in.weight", req_tensor(weights_ctx_, "dec.c2.in.weight"));
+            dj_.c2_in_b  = load_dj("dec.c2.in.bias",   req_tensor(weights_ctx_, "dec.c2.in.bias"));
+            dj_.c2_out_w = load_dj("dec.c2.out.weight",req_tensor(weights_ctx_, "dec.c2.out.weight"));
+            dj_.c2_gate  = load_scalar_or_dummy("dec.c2.gate", req_tensor(weights_ctx_, "dec.c2.gate"), 0.0f);
         }
         if (cfg_.dec_lstm_hidden > 0) {
             dj_.lstm_hidden = cfg_.dec_lstm_hidden;
-            dj_.lstm_w_ih   = read_tensor_f32(fh, gf, "dec.lstm.w_ih",        req_tensor(weights_ctx_, "dec.lstm.w_ih"));
-            dj_.lstm_w_hh   = read_tensor_f32(fh, gf, "dec.lstm.w_hh",        req_tensor(weights_ctx_, "dec.lstm.w_hh"));
-            dj_.lstm_b_ih   = read_tensor_f32(fh, gf, "dec.lstm.b_ih",        req_tensor(weights_ctx_, "dec.lstm.b_ih"));
-            dj_.lstm_b_hh   = read_tensor_f32(fh, gf, "dec.lstm.b_hh",        req_tensor(weights_ctx_, "dec.lstm.b_hh"));
-            dj_.lstm_proj_w = read_tensor_f32(fh, gf, "dec.lstm.proj.weight", req_tensor(weights_ctx_, "dec.lstm.proj.weight"));
-            dj_.lstm_gate   = read_scalar_f32(fh, gf, "dec.lstm.gate",        req_tensor(weights_ctx_, "dec.lstm.gate"));
+            dj_.lstm_w_ih   = load_dj("dec.lstm.w_ih",        req_tensor(weights_ctx_, "dec.lstm.w_ih"));
+            dj_.lstm_w_hh   = load_dj("dec.lstm.w_hh",        req_tensor(weights_ctx_, "dec.lstm.w_hh"));
+            dj_.lstm_b_ih   = load_dj("dec.lstm.b_ih",        req_tensor(weights_ctx_, "dec.lstm.b_ih"));
+            dj_.lstm_b_hh   = load_dj("dec.lstm.b_hh",        req_tensor(weights_ctx_, "dec.lstm.b_hh"));
+            dj_.lstm_proj_w = load_dj("dec.lstm.proj.weight", req_tensor(weights_ctx_, "dec.lstm.proj.weight"));
+            dj_.lstm_gate   = load_scalar_or_dummy("dec.lstm.gate", req_tensor(weights_ctx_, "dec.lstm.gate"), 0.0f);
         }
         if (ggml_tensor * le = opt_tensor(weights_ctx_, "lang_embed.weight")) {
             dj_.lang_embed_dim  = (int) le->ne[0];
             dj_.lang_embed_rows = (int) le->ne[1];
-            dj_.lang_embed = read_tensor_f32(fh, gf, "lang_embed.weight", le);
+            account_dj(le);
+            dj_.lang_embed = load_f32_or_dummy("lang_embed.weight", le);
         }
         if (ggml_tensor * ld = opt_tensor(weights_ctx_, "lang_dec.weight")) {
             dj_.lang_dec_rows = (int) ld->ne[1];
-            dj_.lang_dec = read_tensor_f32(fh, gf, "lang_dec.weight", ld);
+            dj_.lang_dec = load_dj("lang_dec.weight", ld);
         }
 
-        dj_.join_enc_w = read_tensor_f32(fh, gf, "join.enc.weight", req_tensor(weights_ctx_, "join.enc.weight"));
-        dj_.join_enc_b = read_tensor_f32(fh, gf, "join.enc.bias",   req_tensor(weights_ctx_, "join.enc.bias"));
-        dj_.join_dec_w = read_tensor_f32(fh, gf, "join.dec.weight", req_tensor(weights_ctx_, "join.dec.weight"));
-        dj_.join_dec_b = read_tensor_f32(fh, gf, "join.dec.bias",   req_tensor(weights_ctx_, "join.dec.bias"));
-        dj_.join_out_w = read_tensor_f32(fh, gf, "join.out.weight", req_tensor(weights_ctx_, "join.out.weight"));
-        dj_.join_out_b = read_tensor_f32(fh, gf, "join.out.bias",   req_tensor(weights_ctx_, "join.out.bias"));
+        dj_.join_enc_w = load_dj("join.enc.weight", req_tensor(weights_ctx_, "join.enc.weight"));
+        dj_.join_enc_b = load_dj("join.enc.bias",   req_tensor(weights_ctx_, "join.enc.bias"));
+        dj_.join_dec_w = load_dj("join.dec.weight", req_tensor(weights_ctx_, "join.dec.weight"));
+        dj_.join_dec_b = load_dj("join.dec.bias",   req_tensor(weights_ctx_, "join.dec.bias"));
+        dj_.join_out_w = load_dj("join.out.weight", req_tensor(weights_ctx_, "join.out.weight"));
+        dj_.join_out_b = load_dj("join.out.bias",   req_tensor(weights_ctx_, "join.out.bias"));
         if (cfg_.num_durations > 0) {
-            dj_.join_dur_w = read_tensor_f32(fh, gf, "join.dur.weight", req_tensor(weights_ctx_, "join.dur.weight"));
-            dj_.join_dur_b = read_tensor_f32(fh, gf, "join.dur.bias",   req_tensor(weights_ctx_, "join.dur.bias"));
+            dj_.join_dur_w = load_dj("join.dur.weight", req_tensor(weights_ctx_, "join.dur.weight"));
+            dj_.join_dur_b = load_dj("join.dur.bias",   req_tensor(weights_ctx_, "join.dur.bias"));
         }
 
         cleanup_gf();
@@ -610,6 +668,26 @@ TinyAsrModel::~TinyAsrModel() {
     if (weights_ctx_) ggml_free(weights_ctx_);
     if (cpu_backend_) ggml_backend_free(cpu_backend_);
     if (backend_)     ggml_backend_free(backend_);
+}
+
+FitResult TinyAsrModel::measure_weights() const {
+    if (!metadata_only_) fail("measurement requires a metadata-only model");
+    FitResult result;
+    const auto device = ggml_backend_get_device(backend_);
+    if (!device) fail("no compute backend available");
+    result.device_name = ggml_backend_dev_name(device);
+    result.device_is_cpu = ::parakeet::backend_is_cpu(backend_);
+    result.device_shares_host_memory = ::parakeet::backend_shares_host_memory(backend_);
+    size_t free_bytes = 0, total_bytes = 0;
+    ::parakeet::backend_device_memory(backend_, free_bytes, total_bytes);
+    result.device_free_bytes = free_bytes;
+    result.device_total_bytes = total_bytes;
+    result.device.weights_bytes = measured_weights_bytes_;
+    result.host_bytes = fitutil::sat_add(
+        (uint64_t) gguf_meta_bytes_,
+        fitutil::sat_add((uint64_t) ggml_get_mem_size(weights_ctx_) + ggml_context_overhead(),
+                         host_dj_bytes_));
+    return result;
 }
 
 int TinyAsrModel::resolve_language(const std::string & language) const {
