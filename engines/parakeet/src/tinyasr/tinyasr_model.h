@@ -67,7 +67,19 @@ struct ModelConfig {
 
     bool is_tdt() const noexcept { return num_durations > 0; }
     int max_downsampling_factor() const noexcept;
+    int lcm_downsampling_factor() const noexcept;
     int total_layers() const noexcept;
+};
+
+// Identity of the GGUF file loaded by TinyAsrModel (matches qvac_coreml::SourceStat).
+struct LoadedFileStat {
+    std::string path;
+    uint64_t size = 0;
+    int64_t mtime_ns = 0;
+    uint64_t ino = 0;
+    uint64_t dev = 0;
+    bool valid = false;
+    bool changed = false;
 };
 
 // Subsampling weights (shared layout between Zipformer & Zapformer)
@@ -246,8 +258,10 @@ public:
 
     bool metadata_only() const noexcept { return metadata_only_; }
     FitResult measure_weights() const;
+    uint64_t weights_bytes() const noexcept { return measured_weights_bytes_; }
     uint64_t host_dj_bytes() const noexcept { return host_dj_bytes_; }
     size_t gguf_meta_bytes() const noexcept { return gguf_meta_bytes_; }
+    const LoadedFileStat & source_stat() const noexcept { return source_stat_; }
 
     const ModelConfig & config() const noexcept { return cfg_; }
     const SubsamplingWeights & subsampling() const noexcept { return sub_; }
@@ -287,6 +301,7 @@ private:
     uint64_t measured_weights_bytes_ = 0;
     uint64_t host_dj_bytes_ = 0;
     size_t gguf_meta_bytes_ = 0;
+    LoadedFileStat source_stat_;
 };
 
 } // namespace parakeet::tinyasr::detail

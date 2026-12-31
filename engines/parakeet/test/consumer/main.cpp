@@ -22,12 +22,18 @@ int main() {
     // Exported C entry point; restores the default stderr sink.
     parakeet_log_set(nullptr, nullptr);
 
-    // Reference (never invoke) the CLI entry point so the linker must
-    // resolve the library's full transitive symbol closure. volatile so
-    // the optimizer cannot discard the reference.
+    // Reference (never invoke) the CLI entry points and TinyASR fit preflight so
+    // the linker must resolve the library's full transitive symbol closure.
+    // volatile so the optimizer cannot discard the references.
     int (*volatile cli)(int, char **) = &parakeet_cli_main;
-    if (cli == nullptr) {
-        std::fprintf(stderr, "parakeet_cli_main unexpectedly null\n");
+    int (*volatile tinyasr_cli)(int, char **) = &parakeet_tinyasr_cli_main;
+    parakeet::FitResult (*volatile tinyasr_fit)(
+        const parakeet::tinyasr::Options &,
+        const parakeet::tinyasr::TranscribeRequest &,
+        double,
+        uint64_t) = &parakeet::tinyasr::fit_params;
+    if (cli == nullptr || tinyasr_cli == nullptr || tinyasr_fit == nullptr) {
+        std::fprintf(stderr, "exported qvac-parakeet entry point unexpectedly null\n");
         return 1;
     }
 

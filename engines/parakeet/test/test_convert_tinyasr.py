@@ -54,9 +54,47 @@ def _write_safetensors(path: Path, tensors: dict[str, np.ndarray], metadata: dic
             f.write(b)
 
 
+def _pack_tzf_quant(arr: np.ndarray, bits: int, group: int, scale_type: int) -> tuple[bytes, bytes, np.ndarray]:
+    """Pack a float32 tensor into TZF kind==1 quantized storage and return (qbytes, sbytes, dequant_ref)."""
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    rows = a.shape[0]
+    cols = int(np.prod(a.shape[1:])) if a.ndim > 1 else 1
+    padded = ((cols + group - 1) // group) * group
+    mat = np.zeros((rows, padded), dtype=np.float32)
+    mat[:, :cols] = a.reshape(rows, cols)
+    blocks = mat.reshape(-1, group)
+    qmax = 127.0 if bits == 8 else 7.0
+    max_abs = np.max(np.abs(blocks), axis=1)
+    scales_f32 = np.where(max_abs > 0.0, max_abs / qmax, 1.0).astype(np.float32)
+    if scale_type == 1:
+        scales_stored = scales_f32.astype("<f2")
+        scales_eff = scales_stored.astype(np.float32)
+    else:
+        scales_stored = scales_f32.astype("<f4")
+        scales_eff = scales_stored
+    q = np.clip(np.round(blocks / scales_eff[:, None]), -qmax, qmax).astype(np.int32)
+    if bits == 8:
+        qbytes = q.astype(np.int8).tobytes()
+    elif bits == 4:
+        flat = (q.reshape(-1) + 8).astype(np.uint8)
+        if len(flat) % 2:
+            flat = np.concatenate([flat, np.array([8], dtype=np.uint8)])
+        packed = (flat[0::2] & 0x0F) | ((flat[1::2] & 0x0F) << 4)
+        qbytes = packed.tobytes()
+    else:
+        raise ValueError(bits)
+    dequant = (q.astype(np.float32) * scales_eff[:, None]).reshape(rows, padded)[:, :cols].copy().reshape(a.shape)
+    return qbytes, scales_stored.tobytes(), dequant
+
+
 def _write_tzf_gz(path: Path, magic: bytes, rcfg: dict[str, int], tcfg: dict[str, str],
-                  tensors: dict[str, np.ndarray], tokens: list[str]) -> None:
+                  tensors: dict[str, np.ndarray], tokens: list[str],
+                  quant_specs: dict[str, tuple[int, int, int]] | None = None) -> dict[str, np.ndarray]:
+    """Write a .tzf.gz file (supporting both kind=0 F32 and kind=1 INT4/INT8 packed tensors).
+    Returns the exact expected float32 dequantized tensors.
+    """
     buf = bytearray(magic)
+    expected: dict[str, np.ndarray] = {}
     def w_str(s: str) -> None:
         b = s.encode("utf-8")
         buf.extend(struct.pack("<H", len(b)))
@@ -78,16 +116,32 @@ def _write_tzf_gz(path: Path, magic: bytes, rcfg: dict[str, int], tcfg: dict[str
     for k, arr in tensors.items():
         a = np.ascontiguousarray(arr, dtype=np.float32)
         w_str(k)
-        buf.extend(struct.pack("<BB", 0, a.ndim))
-        for d in a.shape:
-            buf.extend(struct.pack("<I", d))
-        align4()
-        buf.extend(a.tobytes())
+        spec = (quant_specs or {}).get(k)
+        if spec is None:
+            buf.extend(struct.pack("<BB", 0, a.ndim))
+            for d in a.shape:
+                buf.extend(struct.pack("<I", d))
+            align4()
+            buf.extend(a.tobytes())
+            expected[k] = a
+        else:
+            bits, group, scale_type = spec
+            qbytes, sbytes, deq = _pack_tzf_quant(a, bits, group, scale_type)
+            buf.extend(struct.pack("<BB", 1, a.ndim))
+            for d in a.shape:
+                buf.extend(struct.pack("<I", d))
+            buf.extend(struct.pack("<BIB", bits, group, scale_type))
+            align4()
+            buf.extend(qbytes)
+            align4()
+            buf.extend(sbytes)
+            expected[k] = deq
     buf.extend(struct.pack("<I", len(tokens)))
     for p in tokens:
         w_str(p)
     with gzip.open(path, "wb") as f:
         f.write(buf)
+    return expected
 
 
 def _rng_arr(rng: np.random.Generator, shape: tuple[int, ...]) -> np.ndarray:
@@ -293,19 +347,70 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="tinyasr-conv-test-") as td:
         root = Path(td)
 
-        # 1. Zipformer: .tzf.gz -> f32 / q8_0 / q4_0
+        # 1. Zipformer: .tzf.gz -> f32 / f16 / q8_0 / q4_0 + sensitivity split & exact tensor types
         z_cfg, z_sd, z_tok = _make_zipformer_state(rng)
         z_tzf = root / "zip.tzf.gz"
         _write_tzf_gz(z_tzf, b"TZF3", z_cfg["runtime_config"], z_cfg["text_config"], z_sd, z_tok)
-        for ot in ("f32", "q8_0", "q4_0"):
+        readers_z: dict[str, gguf.GGUFReader] = {}
+        for ot in ("f32", "f16", "q8_0", "q4_0"):
             r = _run_conv(z_tzf, root / f"zip.{ot}.gguf", ot)
             assert r.get_field("tinyasr.arch").contents() == "zipformer"
             assert r.get_field("tinyasr.first_block_all").contents() is True
             assert len(r.tensors) > 50
             for t in r.tensors:
                 assert len(t.name) < 64, t.name
+            readers_z[ot] = r
 
-        # 2. Zapformer: compare HF training-layout safetensors vs runtime-layout .tzf.gz
+        # Check exact tensor types on f16, q8_0, q4_0 (including Q4_0 vs Q8_0 sensitivity split).
+        z_q4_types = {t.name: t.tensor_type for t in readers_z["q4_0"].tensors}
+        z_q8_types = {t.name: t.tensor_type for t in readers_z["q8_0"].tensors}
+        z_f16_types = {t.name: t.tensor_type for t in readers_z["f16"].tensors}
+        # Large encoder FFN linear (>= 64 rows, cols % 32 == 0) uses Q4_0 in q4_0 mode, Q8_0 in q8_0, F16 in f16.
+        assert z_q4_types["enc.s1.l0.ff2.in.weight"] == gguf.GGMLQuantizationType.Q4_0
+        assert z_q8_types["enc.s1.l0.ff2.in.weight"] == gguf.GGMLQuantizationType.Q8_0
+        assert z_f16_types["enc.s1.l0.ff2.in.weight"] == gguf.GGMLQuantizationType.F16
+        # High-precision matrices: dec.emb stays F16, join.out & enc_emb.cn.pw1 stay Q8_0 under --outtype q4_0.
+        assert z_q4_types["dec.emb.weight"] == gguf.GGMLQuantizationType.F16
+        assert z_q4_types["join.out.weight"] == gguf.GGMLQuantizationType.Q8_0
+        assert z_q4_types["enc_emb.cn.pw1.weight"] == gguf.GGMLQuantizationType.Q8_0
+        # Convolutions, norms, biases, and positional tables stay exact F32.
+        for exact_name in ("enc_emb.conv0.weight", "enc.s0.l0.c1.dw_c.weight", "enc.s0.l0.norm.bias", "enc.s0.l0.aw.pos.weight"):
+            assert z_q4_types[exact_name] == gguf.GGMLQuantizationType.F32, exact_name
+            assert z_f16_types[exact_name] == gguf.GGMLQuantizationType.F32, exact_name
+
+        # 2. Packed TZF kind==1 decoding: INT4 + INT8, F16 + F32 scales, non-group-multiple padded rows & multi-group rows
+        quant_specs = {
+            # cols=32, group=24 -> padded=48 (non-group-multiple padded row!), INT4 + F16 scales
+            "encoder.encoders.0.layers.0.feed_forward2.in_proj.weight": (4, 24, 1),
+            # cols=64, group=16 -> 4 groups per row, INT4 + F32 scales
+            "encoder.encoders.1.encoder.layers.0.feed_forward2.in_proj.weight": (4, 16, 0),
+            # cols=128, group=48 -> padded=144 (non-group-multiple!), INT8 + F16 scales
+            "encoder_embed.convnext.pointwise_conv1.weight": (8, 48, 1),
+            # cols=32, group=12 -> padded=36, INT8 + F32 scales
+            "joiner.output_linear.weight": (8, 12, 0),
+        }
+        z_packed_tzf = root / "zip-packed.tzf.gz"
+        expected_deq = _write_tzf_gz(
+            z_packed_tzf, b"TZF6", z_cfg["runtime_config"], z_cfg["text_config"], z_sd, z_tok, quant_specs=quant_specs
+        )
+        r_packed = _run_conv(z_packed_tzf, root / "zip-packed.f32.gguf", "f32")
+        packed_map = {t.name: t.data for t in r_packed.tensors}
+        checks = [
+            ("enc.s0.l0.ff2.in.weight", "encoder.encoders.0.layers.0.feed_forward2.in_proj.weight", 0.02),
+            ("enc.s1.l0.ff2.in.weight", "encoder.encoders.1.encoder.layers.0.feed_forward2.in_proj.weight", 0.02),
+            ("enc_emb.cn.pw1.weight", "encoder_embed.convnext.pointwise_conv1.weight", 0.002),
+            ("join.out.weight", "joiner.output_linear.weight", 0.002),
+        ]
+        for gguf_name, src_name, max_err in checks:
+            got = packed_map[gguf_name].reshape(expected_deq[src_name].shape)
+            # Must match exact TZF kind==1 dequantization bit-for-bit (within f32 rounding)
+            assert np.allclose(got, expected_deq[src_name], atol=1e-6), f"packed TZF decode mismatch on {gguf_name}"
+            # And must stay close to original unquantized float weights
+            orig = z_sd[src_name].reshape(expected_deq[src_name].shape)
+            err = float(np.max(np.abs(got - orig)))
+            assert err < max_err, f"packed TZF quant error too high on {gguf_name}: {err} >= {max_err}"
+
+        # 3. Zapformer: compare HF training-layout safetensors vs runtime-layout .tzf.gz
         zap_cfg, zap_train_sd, zap_tok = _make_zapformer_state(rng)
         hf_dir = root / "zap-hf"
         hf_dir.mkdir()
@@ -332,9 +437,16 @@ def main() -> None:
         for name in hf_tensors:
             assert np.allclose(hf_tensors[name], tzf_tensors[name], atol=1e-6), f"mismatch on {name}"
 
-        # Also test quantized Zapformer export
-        _run_conv(zap_tzf, root / "zap.q8_0.gguf", "q8_0")
-        _run_conv(zap_tzf, root / "zap.q4_0.gguf", "q4_0")
+        # Also test f16 / q8_0 / q4_0 Zapformer export and verify stack orthogonal proj stays F32
+        for ot in ("f16", "q8_0", "q4_0"):
+            rz = _run_conv(zap_tzf, root / f"zap.{ot}.gguf", ot)
+            zt = {t.name: t.tensor_type for t in rz.tensors}
+            assert zt["enc.s0.proj.weight"] == gguf.GGMLQuantizationType.F32
+            assert zt["enc.s1.proj.weight"] == gguf.GGMLQuantizationType.F32
+            assert zt["join.dur.weight"] == gguf.GGMLQuantizationType.F32
+            if ot == "q4_0":
+                assert zt["enc.s1.l0.ff1.in.weight"] == gguf.GGMLQuantizationType.Q4_0
+                assert zt["join.out.weight"] == gguf.GGMLQuantizationType.Q8_0
 
     print("test-converter-tinyasr: ALL PASSED")
 

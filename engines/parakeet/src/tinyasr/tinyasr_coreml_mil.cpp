@@ -4,28 +4,35 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 namespace parakeet::tinyasr::detail {
-namespace {
 
-[[noreturn]] void fail(const std::string & msg) {
-    throw std::runtime_error("tinyasr coreml mil: " + msg);
-}
-
-// IEEE-754 float32 -> float16 (round-to-nearest-even, finite clamp to +-65504).
-uint16_t f32_to_f16(float value) {
+uint16_t tinyasr_f32_to_f16(float value, bool reject_nan) {
+    if (std::isnan(value)) {
+        if (reject_nan) {
+            throw std::runtime_error("tinyasr coreml mil: NaN weight or constant value");
+        }
+        return 0;
+    }
     if (!std::isfinite(value)) {
-        value = std::isnan(value) ? 0.0f : (value > 0.0f ? 65504.0f : -65504.0f);
+        value = (value > 0.0f) ? 65504.0f : -65504.0f;
     } else if (value > 65504.0f) {
         value = 65504.0f;
     } else if (value < -65504.0f) {
@@ -44,7 +51,8 @@ uint16_t f32_to_f16(float value) {
         const uint32_t shift = static_cast<uint32_t>(14 - half_exp);
         uint32_t rounded = mant >> shift;
         const uint32_t halfway = 1u << (shift - 1);
-        if ((mant & (halfway - 1)) != 0 || ((mant & halfway) != 0 && (rounded & 1u) != 0)) {
+        const uint32_t rem = mant & ((halfway << 1) - 1u);
+        if (rem > halfway || (rem == halfway && (rounded & 1u) != 0)) {
             ++rounded;
         }
         return static_cast<uint16_t>(sign | rounded);
@@ -56,6 +64,46 @@ uint16_t f32_to_f16(float value) {
         return static_cast<uint16_t>(sign | (static_cast<uint32_t>(half_exp + 1) << 10));
     }
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(half_exp) << 10) | (rounded >> 13));
+}
+
+float tinyasr_f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            int shift = 0;
+            uint32_t m = mant;
+            do { m <<= 1; ++shift; } while ((m & 0x400u) == 0);
+            bits = sign | (static_cast<uint32_t>(127 - 15 - shift + 1) << 23) | ((m & 0x3ffu) << 13);
+        }
+    } else if (exp == 0x1fu) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+namespace {
+
+[[noreturn]] void fail(const std::string & msg) {
+    throw std::runtime_error("tinyasr coreml mil: " + msg);
+}
+
+inline uint16_t f32_to_f16(float value) {
+    return tinyasr_f32_to_f16(value, /*reject_nan=*/true);
+}
+
+void check_cancelled(CoremlCancelFn cancel_fn, void * cancel_ctx) {
+    if (cancel_fn && cancel_fn(cancel_ctx)) {
+        fail("Core ML generation abandoned");
+    }
 }
 
 // Read any ggml weight tensor (host or device, quantized or F16/F32) into host F32.
@@ -596,28 +644,29 @@ public:
         return add(sp, lin);
     }
 
-    // Zipformer BiasNorm in FP16:
-    //   diff = (x - bias) * 0.25
-    //   inv_rms = rsqrt(mean(diff^2, axis=1), eps=1e-6)  (= 4 / sqrt(mean((x-b)^2) + 1.6e-5))
-    //   out = x * (inv_rms * (norm_scale * 0.25))
+    // Zipformer BiasNorm in FP16 (scaled by 1/4 before squaring so |x - bias| up to 1023
+    // never overflows FP16, with strictly normal FP16 epsilon):
     Var bias_norm(const Var & x, const std::vector<float> & bias_f32, float norm_scale) {
         const int64_t C = x.shape[1];
         Var b = const_blob(bias_f32, { 1, C, 1, 1 });
         Var diff = scale(sub(x, b), 0.25f);
         Var sq = mul(diff, diff);
         Var m = reduce_mean_axis1(sq);
-        Var inv = rsqrt_op(m, 1e-6f);
+        Var inv = rsqrt_op(m, 6.2e-5f);
         Var factor = scale(inv, norm_scale * 0.25f);
         return mul(x, factor);
     }
 
-    // Zapformer RmsNorm in FP16:
-    //   x * (scale * rsqrt(mean(x^2, axis=1) + eps^2))
+    // Zapformer RmsNorm in FP16 (scaled before squaring so |x| up to 2047 never
+    // overflows FP16 while keeping (eps * k)^2 strictly above FP16 subnormal range):
     Var zap_rms_norm(const Var & x, float norm_scale, float eps) {
-        Var sq = mul(x, x);
+        const float k = (eps * 0.125f * eps * 0.125f >= 1e-4f) ? 0.125f : 0.25f;
+        Var xs = scale(x, k);
+        Var sq = mul(xs, xs);
         Var m = reduce_mean_axis1(sq);
-        Var inv = rsqrt_op(m, eps * eps);
-        return mul(x, scale(inv, norm_scale));
+        const float scaled_eps2 = std::max(6.2e-5f, (eps * k) * (eps * k));
+        Var inv = rsqrt_op(m, scaled_eps2);
+        return mul(x, scale(inv, norm_scale * k));
     }
 
     // 2D Conv (handles 1x1 linear, 2D subsampling, 2D depthwise, and 1D depthwise along W)
@@ -1024,10 +1073,24 @@ Var zip_conv_module(MilBuilder & b, const Var & x, const ZipformerConvWeights & 
     return b.linear_1x1(y, cw.out_w, cw.out_b);
 }
 
-CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b) {
+CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b,
+                                      CoremlCancelFn cancel_fn, void * cancel_ctx) {
     const auto & cfg = model.config();
     const auto & sub = model.subsampling();
+    if (cfg.n_mels != 80) {
+        fail("Core ML Zipformer subsampling requires n_mels == 80");
+    }
     const int T_50 = cfg.chunk_frames;
+    if (T_50 <= 0 || (T_50 % cfg.output_downsampling_factor) != 0) {
+        fail("zipformer chunk_frames must be divisible by output_downsampling_factor");
+    }
+    for (int s = 0; s < cfg.n_stacks; ++s) {
+        const int ds = cfg.downsampling_factor[static_cast<size_t>(s)];
+        if (ds <= 0 || (T_50 % ds) != 0 || (cfg.left_context_frames % ds) != 0 ||
+            (cfg.left_context_frames / ds) < 1) {
+            fail("zipformer stack " + std::to_string(s) + " downsampling factor incompatible with chunk/left_context");
+        }
+    }
     const int chunk_fbank = 2 * T_50 + 13;
     const int d0 = cfg.encoder_dim[0];
 
@@ -1071,6 +1134,7 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
     stack_outputs.reserve(static_cast<size_t>(cfg.n_stacks));
 
     for (int s = 0; s < cfg.n_stacks; ++s) {
+        check_cancelled(cancel_fn, cancel_ctx);
         const int d = cfg.encoder_dim[static_cast<size_t>(s)];
         const int ds = cfg.downsampling_factor[static_cast<size_t>(s)];
         const int nl = cfg.num_encoder_layers[static_cast<size_t>(s)];
@@ -1278,30 +1342,42 @@ Var zap_ffn(MilBuilder & b, const Var & x,
     return b.linear_1x1(h, out_w, out_b);
 }
 
-// O(1)-bounded causal weighted mean using upper-triangular matmul for cumsum (100% ANE):
-//   running_mean[t] = prev_mean * alpha[t] + (x @ U)[t] * beta[t]
-//   out = running_mean * weights
-Var zap_causal_weighted_mean(MilBuilder & b, const Var & x, const Var & utri,
+// Drift-free causal weighted mean using host FP64 master sums + in-chunk delta form:
+//   running_mean[t] = prev_mean + beta[t] * (cumsum(x)[t] - (t + 1) * prev_mean)
+//   chunk_mean      = cumsum(x)[T - 1] / T   (returned to host to update FP64 master sum)
+// Eliminates FP16 alpha->1.0 stalling and FTZ beta->0 collapse over long streams.
+Var zap_causal_weighted_mean(MilBuilder & b, const Var & x, const Var & utri, const Var & ramp,
                              const ggml_tensor * weights_t,
-                             const Var & prev_mean, const Var & alpha, const Var & beta,
-                             Var & next_mean) {
+                             const Var & prev_mean, const Var & beta,
+                             Var & chunk_mean_out) {
     const int64_t C = x.shape[1];
     const int64_t T = x.shape[3];
     Var x4 = b.reshape(x, { 1, 1, C, T });
     Var cs = b.reshape(b.matmul(x4, utri), { 1, C, 1, T });
-    Var run_mean = b.add(b.mul(prev_mean, alpha), b.mul(cs, beta));
-    next_mean = b.slice_axis(run_mean, 3, T - 1, T);
+    Var diff = b.sub(cs, b.mul(prev_mean, ramp));
+    Var run_mean = b.add(prev_mean, b.mul(diff, beta));
+    chunk_mean_out = b.scale(b.slice_axis(cs, 3, T - 1, T), 1.0f / static_cast<float>(T));
     Var w = b.const_blob(read_ggml_f32(weights_t), { 1, C, 1, 1 });
     return b.mul(run_mean, w);
 }
 
-CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b) {
+CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b,
+                                      CoremlCancelFn cancel_fn, void * cancel_ctx) {
     const auto & cfg = model.config();
     const auto & sub = model.subsampling();
+    if (cfg.n_mels != 80) {
+        fail("Core ML Zapformer subsampling requires n_mels == 80");
+    }
     const int T_50 = cfg.chunk_frames;
-    const int max_ds = cfg.max_downsampling_factor();
-    if (T_50 % max_ds != 0) {
-        fail("zapformer chunk_frames must be divisible by max_downsampling_factor");
+    const int lcm_ds = cfg.lcm_downsampling_factor();
+    if (T_50 <= 0 || (T_50 % lcm_ds) != 0) {
+        fail("zapformer chunk_frames must be divisible by LCM of all downsampling factors and output_downsampling_factor");
+    }
+    for (int s = 0; s < cfg.n_stacks; ++s) {
+        const int ds = cfg.downsampling_factor[static_cast<size_t>(s)];
+        if (ds <= 0 || (cfg.left_context_frames % ds) != 0 || (cfg.left_context_frames / ds) < 1) {
+            fail("zapformer stack " + std::to_string(s) + " downsampling factor incompatible with left_context");
+        }
     }
     const int chunk_fbank = 2 * T_50 + 7;
     const int d0 = static_cast<int>(sub.out_w->ne[1]);
@@ -1341,6 +1417,7 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
     x = b.add(x, lang_emb);
 
     for (int s = 0; s < cfg.n_stacks; ++s) {
+        check_cancelled(cancel_fn, cancel_ctx);
         const int d = cfg.encoder_dim[static_cast<size_t>(s)];
         const int ds = cfg.downsampling_factor[static_cast<size_t>(s)];
         const int nl = cfg.num_encoder_layers[static_cast<size_t>(s)];
@@ -1364,9 +1441,7 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
         if (has_conv) {
             valid_mask  = b.add_input(sp + "valid_mask",  { 1, 1, 1, T_s });
         }
-        Var wm_alpha    = b.add_input(sp + "wm_alpha",    { 1, 1, 1, T_s });
         Var wm_beta     = b.add_input(sp + "wm_beta",     { 1, 1, 1, T_s });
-        Var norm_alpha  = b.add_input(sp + "norm_alpha",  { 1, nl, 1, T_s });
         Var norm_beta   = b.add_input(sp + "norm_beta",   { 1, nl, 1, T_s });
         Var kv_in       = b.add_input(sp + "kv_cache",    { 1, static_cast<int64_t>(nl) * kv_per_layer, 1, left_s });
         Var wm_in       = b.add_input(sp + "wm_mean",     { 1, static_cast<int64_t>(nl) * wm_per_layer, 1, 1 });
@@ -1376,12 +1451,15 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
             conv_in = b.add_input(sp + "conv_cache", { 1, static_cast<int64_t>(nl) * d, 1, conv_pad });
         }
 
-        // Upper-triangular cumsum matrix [1, 1, T_s, T_s]
+        // Upper-triangular cumsum matrix [1, 1, T_s, T_s] and ramp [1, 1, 1, T_s] = 1..T_s
         std::vector<float> utri_f(static_cast<size_t>(T_s * T_s), 0.0f);
+        std::vector<float> ramp_f(static_cast<size_t>(T_s), 0.0f);
         for (int i = 0; i < T_s; ++i) {
+            ramp_f[static_cast<size_t>(i)] = static_cast<float>(i + 1);
             for (int j = i; j < T_s; ++j) utri_f[static_cast<size_t>(i * T_s + j)] = 1.0f;
         }
         Var utri = b.const_blob(utri_f, { 1, 1, T_s, T_s });
+        Var ramp = b.const_blob(ramp_f, { 1, 1, 1, T_s });
 
         // Precompute AngularFreqBasis [seq_len2, 2*num_freqs]
         const int seq_len2 = 2 * T_s + left_s - 1;
@@ -1400,8 +1478,6 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
                                      : std::vector<Var>{ kv_in };
         auto wm_layers_in = (nl > 1) ? b.split_axis(wm_in, 1, std::vector<int32_t>(static_cast<size_t>(nl), wm_per_layer))
                                      : std::vector<Var>{ wm_in };
-        auto na_layers    = (nl > 1) ? b.split_axis(norm_alpha, 1, std::vector<int32_t>(static_cast<size_t>(nl), 1))
-                                     : std::vector<Var>{ norm_alpha };
         auto nb_layers    = (nl > 1) ? b.split_axis(norm_beta, 1, std::vector<int32_t>(static_cast<size_t>(nl), 1))
                                      : std::vector<Var>{ norm_beta };
         auto nmsq_layers  = (nl > 1) ? b.split_axis(norm_msq_in, 1, std::vector<int32_t>(static_cast<size_t>(nl), 1))
@@ -1447,6 +1523,9 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
             std::vector<float> qkp_b_f = read_ggml_f32(ly.sa_qkp_b);
             const int64_t qkp_in_dim = ly.sa_qkp_w->ne[0];
             const int64_t qkp_out_dim = ly.sa_qkp_w->ne[1];
+            if (qkp_out_dim != static_cast<int64_t>(H) * (2 * qd + pd)) {
+                fail("zapformer sa_qkp_w output dim mismatch");
+            }
             for (int r = H * qd; r < 2 * H * qd; ++r) {
                 qkp_b_f[static_cast<size_t>(r)] *= inv_sq_qd;
                 float * row = qkp_w_f.data() + static_cast<size_t>(r) * static_cast<size_t>(qkp_in_dim);
@@ -1493,8 +1572,8 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
             Var v = b.mul(vg_parts[0], b.sigmoid(vg_parts[1]));
             Var g_out = vg_parts[2];
 
-            Var cawm_out;
-            Var wm = zap_causal_weighted_mean(b, v, utri, ly.sa_wm, cawm_in, wm_alpha, wm_beta, cawm_out);
+            Var cawm_chunk_out;
+            Var wm = zap_causal_weighted_mean(b, v, utri, ramp, ly.sa_wm, cawm_in, wm_beta, cawm_chunk_out);
 
             Var v_full = b.concat({ cv_in, v }, 3);
             Var cv_out = b.slice_axis(v_full, 3, k_len - left_s, k_len);
@@ -1512,9 +1591,9 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
                 Var xc = b.mul(cparts[0], valid_mask);
                 Var yg = b.sigmoid(cparts[1]);
 
-                Var ccwm_out;
-                Var cwm = zap_causal_weighted_mean(b, xc, utri, ly.conv_wm, ccwm_in, wm_alpha, wm_beta, ccwm_out);
-                wm_layers_out.push_back(b.concat({ cawm_out, ccwm_out }, 1));
+                Var ccwm_chunk_out;
+                Var cwm = zap_causal_weighted_mean(b, xc, utri, ramp, ly.conv_wm, ccwm_in, wm_beta, ccwm_chunk_out);
+                wm_layers_out.push_back(b.concat({ cawm_chunk_out, ccwm_chunk_out }, 1));
 
                 Var c_cat = b.concat({ conv_layers_in[static_cast<size_t>(l)], xc }, 3);
                 const int64_t ctot = conv_pad + T_s;
@@ -1529,30 +1608,34 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
                 // FFN 2
                 src = b.add(src, zap_ffn(b, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
             } else {
-                wm_layers_out.push_back(cawm_out);
+                wm_layers_out.push_back(cawm_chunk_out);
             }
 
             // Residual mix: src_orig + 0.25 * (src - src_orig)
             src = b.add(src_orig, b.scale(b.sub(src, src_orig), 0.25f));
 
-            // O(1)-bounded CausalSequenceNorm:
-            //   run_msq = prev_msq * norm_alpha_l + cumsum(mean(src^2)) * norm_beta_l
-            //   scales  = rsqrt(run_msq, 1e-6) * norm_scale + norm_offset
-            Var sq = b.mul(src, src);
+            // Drift-free & overflow-safe CausalSequenceNorm:
+            //   xs = src * 0.25  (safe up to |src| = 1023 without FP16 overflow)
+            //   m_s = mean(xs^2) = mean(src^2) / 16
+            //   run_msq_s = prev_msq_s + beta * (cumsum(m_s) - ramp * prev_msq_s)
+            //   chunk_msq_s = cumsum(m_s)[T_s - 1] / T_s  (returned to host FP64 master)
+            //   scales = rsqrt(relu(run_msq_s), 6.2e-5) * (norm_scale * 0.25) + norm_offset
+            Var xs = b.scale(src, 0.25f);
+            Var sq = b.mul(xs, xs);
             Var m = b.reduce_mean_axis1(sq); // [1, 1, 1, T_s]
             Var cs = b.matmul(m, utri);      // [1, 1, 1, T_s]
-            Var run_msq = b.add(b.mul(nmsq_layers[static_cast<size_t>(l)], na_layers[static_cast<size_t>(l)]),
-                                b.mul(cs, nb_layers[static_cast<size_t>(l)]));
-            nmsq_layers_out.push_back(b.slice_axis(run_msq, 3, T_s - 1, T_s));
-            Var scales = b.add_scalar(b.scale(b.rsqrt_op(run_msq, 1e-6f), ly.norm_scale), ly.norm_offset);
+            Var prev_msq = nmsq_layers[static_cast<size_t>(l)];
+            Var run_msq = b.add(prev_msq, b.mul(b.sub(cs, b.mul(prev_msq, ramp)), nb_layers[static_cast<size_t>(l)]));
+            nmsq_layers_out.push_back(b.scale(b.slice_axis(cs, 3, T_s - 1, T_s), 1.0f / static_cast<float>(T_s)));
+            Var scales = b.add_scalar(b.scale(b.rsqrt_op(b.relu(run_msq), 6.2e-5f), ly.norm_scale * 0.25f), ly.norm_offset);
             src = b.clip(b.mul(src, scales), -5.0f, 5.0f);
 
             src_with_bypass = b.add(src_with_bypass, b.scale(src, st.residual_scales[static_cast<size_t>(l + 1)]));
         }
 
         b.add_output(sp + "kv_cache_out", b.concat(kv_layers_out, 1));
-        b.add_output(sp + "wm_mean_out", b.concat(wm_layers_out, 1));
-        b.add_output(sp + "norm_msq_out", b.concat(nmsq_layers_out, 1));
+        b.add_output(sp + "wm_chunk_mean_out", b.concat(wm_layers_out, 1));
+        b.add_output(sp + "norm_chunk_msq_out", b.concat(nmsq_layers_out, 1));
         if (has_conv) {
             b.add_output(sp + "conv_cache_out", b.concat(conv_layers_out, 1));
         }
@@ -1588,32 +1671,180 @@ CoremlPackageInfo build_zapformer_mil(const TinyAsrModel & model, MilBuilder & b
     return info;
 }
 
-uint64_t fnv1a64(uint64_t h, const void * data, size_t n) {
-    const auto * p = static_cast<const uint8_t *>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
+// Portable zero-dependency FIPS 180-4 SHA-256 for full-file content keying.
+class Sha256 {
+public:
+    Sha256() {
+        h_[0] = 0x6a09e667u; h_[1] = 0xbb67ae85u; h_[2] = 0x3c6ef372u; h_[3] = 0xa54ff53au;
+        h_[4] = 0x510e527fu; h_[5] = 0x9b05688cu; h_[6] = 0x1f83d9abu; h_[7] = 0x5be0cd19u;
     }
-    return h;
-}
 
-void hash_str(uint64_t & h, const std::string & s) {
-    const uint64_t n = s.size();
-    h = fnv1a64(h, &n, sizeof(n));
-    h = fnv1a64(h, s.data(), s.size());
-}
+    void update(const void * data, size_t len) {
+        const auto * p = static_cast<const uint8_t *>(data);
+        total_ += len;
+        if (buf_len_ > 0) {
+            const size_t take = std::min(64 - buf_len_, len);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64) {
+                block(buf_);
+                buf_len_ = 0;
+            }
+        }
+        while (len >= 64) {
+            block(p);
+            p += 64;
+            len -= 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf_, p, len);
+            buf_len_ = len;
+        }
+    }
 
-void hash_int(uint64_t & h, int64_t v) {
-    h = fnv1a64(h, &v, sizeof(v));
+    void update_i64(int64_t v) {
+        uint8_t b[8];
+        const uint64_t u = static_cast<uint64_t>(v);
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>(u >> (8 * i));
+        update(b, sizeof(b));
+    }
+
+    void update_str(const std::string & s) {
+        update_i64(static_cast<int64_t>(s.size()));
+        if (!s.empty()) update(s.data(), s.size());
+    }
+
+    std::array<uint8_t, 32> finish() {
+        const uint64_t bits = total_ * 8ull;
+        uint8_t pad = 0x80u;
+        update(&pad, 1);
+        static const uint8_t kZeros[64] = {};
+        if (buf_len_ > 56) {
+            update(kZeros, 64 - buf_len_);
+        }
+        update(kZeros, 56 - buf_len_);
+        uint8_t len_be[8];
+        for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+        update(len_be, 8);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[static_cast<size_t>(4 * i + 0)] = static_cast<uint8_t>(h_[i] >> 24);
+            out[static_cast<size_t>(4 * i + 1)] = static_cast<uint8_t>(h_[i] >> 16);
+            out[static_cast<size_t>(4 * i + 2)] = static_cast<uint8_t>(h_[i] >> 8);
+            out[static_cast<size_t>(4 * i + 3)] = static_cast<uint8_t>(h_[i]);
+        }
+        return out;
+    }
+
+private:
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+    void block(const uint8_t * p) {
+        static constexpr uint32_t kK[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(p[4 * i]) << 24) |
+                   (static_cast<uint32_t>(p[4 * i + 1]) << 16) |
+                   (static_cast<uint32_t>(p[4 * i + 2]) << 8) |
+                   static_cast<uint32_t>(p[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+    }
+
+    uint32_t h_[8]{};
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0;
+    uint64_t total_ = 0;
+};
+
+std::array<uint8_t, 32> file_content_sha256(const std::string & model_path) {
+    std::string memo_key;
+    uint64_t fsize = 0;
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(model_path.c_str(), &st) == 0) {
+        fsize = static_cast<uint64_t>(st.st_size);
+        if (fsize >= 1024ull * 1024ull) {
+#if defined(__APPLE__)
+            const int64_t mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+            const int64_t mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+            memo_key = model_path + "|" + std::to_string(st.st_dev) + "|" + std::to_string(st.st_ino) +
+                       "|" + std::to_string(fsize) + "|" + std::to_string(mtime_ns);
+        }
+    }
+#endif
+    static std::mutex memo_mu;
+    static std::unordered_map<std::string, std::array<uint8_t, 32>> memo;
+    if (!memo_key.empty()) {
+        std::lock_guard<std::mutex> lk(memo_mu);
+        auto it = memo.find(memo_key);
+        if (it != memo.end()) return it->second;
+    }
+
+    std::ifstream fh(model_path, std::ios::binary);
+    if (!fh) {
+        fail("cannot open GGUF file for content digest: " + model_path);
+    }
+    Sha256 sha;
+    std::vector<char> buf(256u * 1024u);
+    while (fh) {
+        fh.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = fh.gcount();
+        if (n > 0) sha.update(buf.data(), static_cast<size_t>(n));
+    }
+    if (!fh.eof() && fh.fail()) {
+        fail("read error while hashing GGUF file: " + model_path);
+    }
+    auto digest = sha.finish();
+    if (!memo_key.empty()) {
+        std::lock_guard<std::mutex> lk(memo_mu);
+        if (memo.size() > 64) memo.clear();
+        memo[memo_key] = digest;
+    }
+    return digest;
 }
 
 } // namespace
 
 CoremlPackageInfo generate_tinyasr_coreml_mlpackage(const TinyAsrModel & model,
-                                                    const std::string & package_dir) {
+                                                    const std::string & package_dir,
+                                                    CoremlCancelFn cancel_fn,
+                                                    void * cancel_ctx) {
     if (model.metadata_only()) {
         fail("cannot generate Core ML package from metadata-only TinyAsrModel");
     }
+    check_cancelled(cancel_fn, cancel_ctx);
     namespace fs = std::filesystem;
     const fs::path root(package_dir);
     const fs::path data_dir = root / "Data" / "com.apple.CoreML";
@@ -1653,13 +1884,15 @@ CoremlPackageInfo generate_tinyasr_coreml_mlpackage(const TinyAsrModel & model,
     BlobStore blobs;
     MilBuilder builder(blobs);
     CoremlPackageInfo info = (model.config().arch == Arch::Zipformer)
-        ? build_zipformer_mil(model, builder)
-        : build_zapformer_mil(model, builder);
+        ? build_zipformer_mil(model, builder, cancel_fn, cancel_ctx)
+        : build_zapformer_mil(model, builder, cancel_fn, cancel_ctx);
 
+    check_cancelled(cancel_fn, cancel_ctx);
     const std::string proto = builder.serialize_model();
     info.weight_bytes = blobs.write_file((weights_dir / "weight.bin").string());
     info.model_proto_bytes = proto.size();
 
+    check_cancelled(cancel_fn, cancel_ctx);
     {
         std::ofstream mf(data_dir / "model.mlmodel", std::ios::binary | std::ios::trunc);
         if (!mf) fail("cannot write model.mlmodel");
@@ -1673,60 +1906,38 @@ CoremlPackageInfo generate_tinyasr_coreml_mlpackage(const TinyAsrModel & model,
 std::string tinyasr_coreml_cache_key(const TinyAsrModel & model,
                                      const std::string & model_path) {
     const auto & cfg = model.config();
-    uint64_t h1 = 14695981039346656037ull;
-    uint64_t h2 = 1099511628211ull ^ 0x9e3779b97f4a7c15ull;
+    Sha256 sha;
+    sha.update_str("tinyasr-coreml-mil");
+    sha.update_i64(TINYASR_COREML_SCHEMA_VERSION);
+    sha.update_i64(static_cast<int64_t>(cfg.arch));
+    sha.update_i64(cfg.n_mels);
+    sha.update_i64(cfg.n_stacks);
+    sha.update_i64(cfg.chunk_frames);
+    sha.update_i64(cfg.left_context_frames);
+    sha.update_i64(cfg.output_downsampling_factor);
+    sha.update_i64(cfg.encoder_out_dim);
+    sha.update_i64(cfg.pos_dim);
+    sha.update_i64(cfg.num_freqs);
+    for (int v : cfg.num_encoder_layers)  sha.update_i64(v);
+    for (int v : cfg.downsampling_factor) sha.update_i64(v);
+    for (int v : cfg.encoder_dim)         sha.update_i64(v);
+    for (int v : cfg.feedforward_dim)     sha.update_i64(v);
+    for (int v : cfg.num_heads)           sha.update_i64(v);
+    for (int v : cfg.query_head_dim)      sha.update_i64(v);
+    for (int v : cfg.value_head_dim)      sha.update_i64(v);
+    for (int v : cfg.pos_head_dim)        sha.update_i64(v);
+    for (int v : cfg.cnn_module_kernel)   sha.update_i64(v);
+    sha.update_str(cfg.name);
 
-    auto mix = [&](int64_t v) {
-        hash_int(h1, v);
-        hash_int(h2, v ^ 0x55aa55aa55aa55aaLL);
-    };
+    const auto content = file_content_sha256(model_path);
+    sha.update(content.data(), content.size());
 
-    mix(TINYASR_COREML_SCHEMA_VERSION);
-    mix(static_cast<int64_t>(cfg.arch));
-    mix(cfg.n_mels);
-    mix(cfg.n_stacks);
-    mix(cfg.chunk_frames);
-    mix(cfg.left_context_frames);
-    mix(cfg.output_downsampling_factor);
-    mix(cfg.encoder_out_dim);
-    mix(cfg.pos_dim);
-    mix(cfg.num_freqs);
-    for (int v : cfg.num_encoder_layers)  mix(v);
-    for (int v : cfg.downsampling_factor) mix(v);
-    for (int v : cfg.encoder_dim)         mix(v);
-    for (int v : cfg.feedforward_dim)     mix(v);
-    for (int v : cfg.num_heads)           mix(v);
-    for (int v : cfg.query_head_dim)      mix(v);
-    for (int v : cfg.value_head_dim)      mix(v);
-    for (int v : cfg.pos_head_dim)        mix(v);
-    for (int v : cfg.cnn_module_kernel)   mix(v);
-    hash_str(h1, cfg.name);
-    hash_str(h2, model_path);
-
-    // Include file size + mtime + first 4 KiB header of the GGUF so weight updates invalidate cache.
-    {
-        std::error_code ec;
-        const auto fsize = std::filesystem::file_size(model_path, ec);
-        if (!ec) {
-            mix(static_cast<int64_t>(fsize));
-        }
-        ec.clear();
-        const auto ftime = std::filesystem::last_write_time(model_path, ec);
-        if (!ec) {
-            mix(static_cast<int64_t>(ftime.time_since_epoch().count()));
-        }
-    }
-    std::ifstream fh(model_path, std::ios::binary);
-    if (fh) {
-        char head[4096];
-        fh.read(head, sizeof(head));
-        const size_t n = static_cast<size_t>(std::max<std::streamsize>(0, fh.gcount()));
-        h1 = fnv1a64(h1, head, n);
-        h2 = fnv1a64(h2, head, n);
-    }
-
+    const auto final_digest = sha.finish();
     std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
+    oss << std::hex << std::setfill('0');
+    for (uint8_t b : final_digest) {
+        oss << std::setw(2) << static_cast<unsigned>(b);
+    }
     return oss.str();
 }
 

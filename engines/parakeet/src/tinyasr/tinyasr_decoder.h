@@ -3,6 +3,7 @@
 #include "parakeet/tinyasr.h"
 #include "tinyasr/tinyasr_model.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,6 +37,9 @@ struct HotwordTrie {
     void build(const ModelConfig & cfg, const std::vector<int32_t> & allowed_ids,
                const std::vector<std::string> & hotwords, float score_bonus);
     int step(int state, int32_t token_id, float & pending, float & delta) const noexcept;
+    // Exact hotword score delta for emitting `token_id` from `(state, pending)`,
+    // including any pending-prefix rollback on mismatch.
+    float preview_delta(int state, int32_t token_id, float pending) const noexcept;
     float lookup_bonus(int state, int32_t token_id) const noexcept;
 };
 
@@ -48,10 +52,15 @@ public:
                const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f);
 
     // Feed encoded frames: enc_out is row-major [n_frames, encoder_out_dim].
-    void decode_frames(const float * enc_out, int n_frames);
+    // Returns false if interrupted by cancellation (`cancel_gen->load() != start_gen`).
+    bool decode_frames(const float * enc_out, int n_frames,
+                       const std::atomic<uint64_t> * cancel_gen = nullptr,
+                       uint64_t start_gen = 0);
 
     // Format current best hypothesis into Result tokens + text.
-    void extract_result(Result & out) const;
+    // When `finalized` is true, incomplete hotword prefixes have their provisional
+    // pending bonus subtracted before selecting the winning hypothesis.
+    void extract_result(Result & out, bool finalized = false) const;
 
     int total_frames() const noexcept { return global_frame_; }
 
@@ -63,8 +72,10 @@ private:
     void compute_decoder_proj(Hypothesis & hyp) const;
     void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob) const;
     void project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const;
-    void decode_greedy(const std::vector<float> & enc_proj, int n_frames);
-    void decode_beam(const std::vector<float> & enc_proj, int n_frames);
+    bool decode_greedy(const std::vector<float> & enc_proj, int n_frames,
+                       const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen);
+    bool decode_beam(const std::vector<float> & enc_proj, int n_frames,
+                     const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen);
 
     const TinyAsrModel & model_;
     int lang_id_ = 0;

@@ -4,9 +4,9 @@ Part of the [parakeet engine documentation](../README.md).
 
 Clean-room Apache-2.0 C++17 `ggml` runtime for the Apache-2.0
 [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR)
-checkpoints (all 38 language packs covering 76+ languages). Ships inside
-`qvac-parakeet` alongside its own `parakeet::tinyasr` C++ API, memory-fit
-preflight (`include/parakeet/tinyasr_fit.h`), and `tinyasr` CLI.
+checkpoints (all 38 language packs covering 75 languages plus script variants).
+Ships inside `qvac-parakeet` alongside its own `parakeet::tinyasr` C++ API,
+memory-fit preflight (`include/parakeet/tinyasr_fit.h`), and `tinyasr` CLI.
 
 ## Architectures supported
 
@@ -28,24 +28,32 @@ zero-dependency C++17 Core ML MLProgram (CoreML6 / specVersion 7) + MILBlob v2
 on-device compiler (`src/tinyasr/tinyasr_coreml_mil.{h,cpp}`,
 `src/tinyasr/tinyasr_coreml.{h,mm}`):
 
-- Works automatically for **all 38 Zipformer2 and Zapformer packs** with zero
-  pre-exported `.mlmodelc` downloads and zero Python/`coremltools` dependencies.
+- Supports both Zipformer2 and Zapformer topologies with zero pre-exported
+  `.mlmodelc` downloads and zero Python/`coremltools` dependencies (numerically
+  validated on Apple M4 Max with `en-es-it-pt` Zipformer2 and `ja` Zapformer).
 - Emits an ANE-native 4D channel-first `[1, C, 1, T]` FP16 streaming chunk
   graph with tiled `K <= 15` depthwise convolutions, pre-projected relative
-  positional encodings, overflow-proof FP16 Swoosh/Swash activations, and
-  `O(1)`-bounded causal weighted-mean / sequence-norm recurrences.
+  positional encodings, overflow-proof scaled FP16 RMS/BiasNorm/SequenceNorm
+  and Swoosh/Swash activations, and drift-free host FP64 master statistics for
+  long-running Zapformer streams.
 - Compiles once on-device via `+[MLModel compileModelAtURL:completionHandler:]`
-  and caches `<stem>.ane-v1-<digest>-<osbuild>.mlmodelc` on disk (~0.45 s MIL
-  compile, ~6 s first ANE compile, **57–80 ms** warm loads thereafter).
+  under a per-key `flock`, publishes atomically with `fsync` + first-writer-wins
+  rename, and caches `<stem>.ane-v2-<sha256>-<osbuild>.mlmodelc` on disk
+  (~0.45 s MIL compile, ~6 s first ANE compile, **57–80 ms** warm loads
+  thereafter). Cache keys hash full GGUF content with SHA-256.
 - Scheduled through the shared `parakeet_coreml` runtime (`engines/coreml`):
   single-admission prepare/load lanes, process-wide shared `MLModel` instances,
-  retirement on prediction failure, and coordinated process-exit wait via
-  `parakeet::coreml_arm_exit_guard()` / `parakeet::coreml_shutdown_for_exit()`.
+  corrupt-bundle quarantine + regeneration, retirement on prediction failure,
+  and coordinated process-exit wait via `parakeet::coreml_arm_exit_guard()` /
+  `parakeet::coreml_shutdown_for_exit()`.
 - Honors `PARAKEET_COREML_DISABLE`, `PARAKEET_COREML_STRICT`,
   `PARAKEET_COREML_COMPUTE_UNITS` (default `cpu_and_ane`), and
   `QVAC_COREML_CACHE_DIR` (when `Options::coreml_cache_dir` is empty).
 - Supports synchronous warm loading and optional background cold compilation
-  (`Options::coreml_sync = false`, `Engine::wait_coreml()`).
+  (`Options::coreml_sync = false`, `Engine::wait_coreml()`). `Engine::transcribe()`
+  honors `TranscribeRequest::streaming_chunks` explicitly: `false` always runs
+  offline full-context GGML, while `true` uses causal streaming (Core ML ANE
+  when ready, GGML otherwise).
 
 ## Convert
 
@@ -120,8 +128,8 @@ Headers: [`include/parakeet/tinyasr.h`](../include/parakeet/tinyasr.h) and
   - Zipformer2 `en-es-it-pt` (`jfk.wav`, 11.0 s): **65.3× RT** on CPU (120 ms encode + 44 ms decode).
   - Zapformer `ja` (6.24 s): **56.8× RT** on CPU (81 ms encode + 26 ms decode), **100.7× RT** on Metal (35 ms encode + 24 ms decode).
 - **Apple Neural Engine (`test-tinyasr-coreml`, `PARAKEET_COREML=ON`, M4 Max):**
-  - Zipformer2 `en-es-it-pt`: **100.0% ANE** (`MLComputePlan`: 2,599 ANE / 0 GPU / 0 CPU), **79 ms** warm load, **2.25–2.58 ms/chunk (137–146× RT)**, `cos = 0.99993`, identical EN/IT/ES transcripts.
-  - Zapformer `ja`: **100.0% ANE** (`MLComputePlan`: 2,093 ANE / 0 GPU / 0 CPU), **57 ms** warm load, **2.57 ms/chunk (130× RT)**, `cos = 0.9985`, identical JA transcript.
+  - Zipformer2 `en-es-it-pt`: **100.0% ANE** (`MLComputePlan`: 2,599 ANE / 0 GPU / 0 CPU), **71–79 ms** warm load, **2.25–2.58 ms/chunk (137–146× RT)**, `cos = 0.99994` (min chunk `0.99991`, partial-chunk flush `0.99991`), identical EN/IT/ES transcripts.
+  - Zapformer `ja`: **100.0% ANE** (`MLComputePlan`: 2,273 ANE / 0 GPU / 0 CPU), **56 ms** warm load, **2.57 ms/chunk (130× RT)**, `cos = 0.9986` (partial-chunk flush `0.9989`, 520-chunk long-stream tail `0.9978`), identical JA transcript.
 - **CTest targets:**
   - `test-tinyasr` (`unit`, model-free): Fbank, synthetic Zipformer2 + LSTM & Zapformer + TDT + Conv2 offline/streaming/beam/hotwords/log-probs/hardening/CLI tests.
   - `test-tinyasr-fit` (`unit`, model-free): metadata-only weightless memory-fit parity, offline & streaming workload scaling, saturated margins, invalid inputs.

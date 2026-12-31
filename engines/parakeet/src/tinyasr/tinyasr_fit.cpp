@@ -84,11 +84,11 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
         }
 #endif
         detail::TinyAsrModel model(options.model_path,
-                                   is_coreml ? false : options.use_gpu,
+                                   options.use_gpu,
                                    options.n_threads,
-                                   is_coreml ? std::string("cpu") : options.backend,
+                                   is_coreml ? (options.use_gpu ? std::string("auto") : std::string("cpu")) : options.backend,
                                    /*metadata_only=*/true);
-        (void) model.resolve_language(request.language);
+        const int lang_id = model.resolve_language(request.language);
 #ifdef PARAKEET_USE_COREML
         if (is_coreml && !coreml_disabled) {
             result.reason = "coreml-memory-estimate-unavailable";
@@ -105,39 +105,55 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
             return result;
         }
         const uint64_t n_samples = (uint64_t) samples_d;
-        const int total_fbank = std::max(
-            9, (int) ((n_samples + (uint64_t) (detail::FBANK_FRAME_SHIFT / 2)) / (uint64_t) detail::FBANK_FRAME_SHIFT));
-
-        // When streaming_chunks is requested, the encoder runs fixed-size causal chunks;
-        // otherwise offline encoding runs over the full utterance frame count.
-        const int chunk_fbank = (cfg.arch == Arch::Zipformer)
-                                    ? (2 * cfg.chunk_frames + 13)
-                                    : (2 * cfg.chunk_frames + 7);
-        const int measure_frames = request.streaming_chunks ? std::max(9, chunk_fbank) : total_fbank;
-        const int measure_chunk = request.streaming_chunks ? cfg.chunk_frames : -1;
+        const uint64_t total_fbank_u64 = std::max<uint64_t>(
+            9ull, (n_samples + (uint64_t) (detail::FBANK_FRAME_SHIFT / 2)) / (uint64_t) detail::FBANK_FRAME_SHIFT);
+        if (total_fbank_u64 > (uint64_t) std::numeric_limits<int>::max() / 4ull) {
+            result.reason = "workload-too-large";
+            return result;
+        }
+        const int total_fbank = (int) total_fbank_u64;
 
         result = model.measure_weights();
         result.model_type = "tinyasr";
 
-        const detail::EncoderMemory enc_mem = (cfg.arch == Arch::Zipformer)
-            ? detail::zipformer_measure_encoder(model, measure_frames, measure_chunk)
-            : detail::zapformer_measure_encoder(model, measure_frames, measure_chunk);
+        // Measure the exact runtime graph: streaming mode measures the real streaming
+        // cache + left-context graph; offline mode measures the full-utterance graph.
+        detail::EncoderMemory enc_mem;
+        if (request.streaming_chunks) {
+            enc_mem = (cfg.arch == Arch::Zipformer)
+                ? detail::zipformer_measure_streaming_encoder(model)
+                : detail::zapformer_measure_streaming_encoder(model);
+        } else {
+            enc_mem = (cfg.arch == Arch::Zipformer)
+                ? detail::zipformer_measure_encoder(model, total_fbank, -1)
+                : detail::zapformer_measure_encoder(model, total_fbank, -1);
+        }
 
         result.device.encoder_compute_bytes = enc_mem.device_bytes;
         result.device.decoder_state_bytes = 0;
         result.device.decoder_compute_bytes = 0;
 
-        // Host buffers: PCM input + Fbank features + encoder output slab + streaming caches +
-        // transducer beam search scratch + scheduler host overhead + CPU execution scratch.
+        // Host buffers: PCM input + Fbank features + encoder output/proj slabs +
+        // packed allowed joiner rows + streaming caches + beam candidate histories +
+        // scheduler host overhead + CPU execution scratch.
         const uint64_t pcm_bytes = sat_mul(n_samples, sizeof(float));
-        const uint64_t fbank_bytes = sat_mul(sat_mul((uint64_t) total_fbank, (uint64_t) cfg.n_mels), sizeof(float));
-        const uint64_t out_frames = std::max<uint64_t>(1, (uint64_t) total_fbank / 4ull);
+        const uint64_t fbank_bytes = sat_mul(sat_mul(total_fbank_u64, (uint64_t) cfg.n_mels), sizeof(float));
+        const uint64_t out_frames = std::max<uint64_t>(1ull, total_fbank_u64 / 4ull);
         const uint64_t enc_out_bytes = sat_mul(sat_mul(out_frames, (uint64_t) cfg.encoder_out_dim), sizeof(float));
         const uint64_t enc_proj_bytes = sat_mul(sat_mul(out_frames, (uint64_t) cfg.joiner_dim), sizeof(float));
-        const uint64_t beam_bytes = sat_mul(
-            (uint64_t) request.beam_size,
+        const uint64_t n_allowed = (uint64_t) model.allowed_token_ids(lang_id).size();
+        const uint64_t packed_joiner_bytes = sat_mul(
+            n_allowed, sat_mul(sat_add((uint64_t) cfg.joiner_dim, 1ull), sizeof(float)));
+        // Peak beam scratch: B active + up to 2B candidate hypotheses (tokens + frames + log_probs + dec_proj) + logits.
+        const uint64_t per_hyp_hist = sat_mul(
+            out_frames, (uint64_t) (sizeof(int32_t) + sizeof(int) + sizeof(float)));
+        const uint64_t per_hyp_state = sat_add(
+            per_hyp_hist,
             sat_add(sat_mul((uint64_t) cfg.joiner_dim, sizeof(float)),
-                    sat_mul((uint64_t) cfg.vocab_size, sizeof(float))));
+                    sat_mul((uint64_t) cfg.dec_lstm_hidden * 2ull, sizeof(float))));
+        const uint64_t beam_bytes = sat_add(
+            sat_mul(sat_mul((uint64_t) request.beam_size, 3ull), per_hyp_state),
+            sat_mul(n_allowed, sizeof(float)));
         const uint64_t stream_bytes = request.streaming_chunks ? detail::stream_state_host_bytes(model) : 0ull;
 
         uint64_t host = result.host_bytes;
@@ -145,6 +161,7 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
         host = sat_add(host, fbank_bytes);
         host = sat_add(host, enc_out_bytes);
         host = sat_add(host, enc_proj_bytes);
+        host = sat_add(host, packed_joiner_bytes);
         host = sat_add(host, beam_bytes);
         host = sat_add(host, stream_bytes);
         host = sat_add(host, enc_mem.host_bytes);

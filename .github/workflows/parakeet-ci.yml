@@ -114,6 +114,7 @@ jobs:
           python -m venv "$qvac_roundtrip_venv"
           "$qvac_roundtrip_venv/bin/python" -m pip install 'numpy==1.26.4' 'gguf==0.19.0'
           "$qvac_roundtrip_venv/bin/python" -B engines/parakeet/test/test_verify_gguf_roundtrip.py
+          "$qvac_roundtrip_venv/bin/python" -B engines/parakeet/test/test_convert_tinyasr.py
 
       - name: Install ccache
         run: |

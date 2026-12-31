@@ -24,6 +24,9 @@
 //   <parakeet/moss_transcribe.h> - MOSS-Transcribe-Diarize TranscribeEngine
 //                                   (separate from Engine; one-pass
 //                                   transcription with speaker labels)
+//   <parakeet/tinyasr.h>         - TinyASR (Zipformer2 & Zapformer) Engine
+//                                   and incremental Stream
+//   <parakeet/tinyasr_fit.h>     - TinyASR metadata-only memory-fit preflight
 //
 // Engine families behind the umbrella `Engine` (auto-routed by GGUF
 // metadata at load time):
@@ -47,3 +50,5 @@
 #include "diarization.h"
 #include "attributed.h"
 #include "moss_transcribe.h"
+#include "tinyasr.h"
+#include "tinyasr_fit.h"

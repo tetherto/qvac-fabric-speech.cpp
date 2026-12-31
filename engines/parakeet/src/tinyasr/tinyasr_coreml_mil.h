@@ -17,7 +17,14 @@ namespace parakeet::tinyasr::detail {
 
 // Bump whenever the emitted MIL graph structure or I/O contract changes so
 // cached `.mlmodelc` bundles rebuild cleanly.
-constexpr int TINYASR_COREML_SCHEMA_VERSION = 1;
+constexpr int TINYASR_COREML_SCHEMA_VERSION = 2;
+
+// Exact IEEE-754 float32 <-> float16 round-to-nearest-even conversion
+// (finite values clamped to +-65504; optional NaN rejection for weight export).
+uint16_t tinyasr_f32_to_f16(float value, bool reject_nan = false);
+float tinyasr_f16_to_f32(uint16_t h) noexcept;
+
+using CoremlCancelFn = bool (*)(void * ctx);
 
 struct CoremlPackageInfo {
     Arch arch = Arch::Zipformer;
@@ -37,10 +44,12 @@ struct CoremlPackageInfo {
 // and `<package_dir>/Data/com.apple.CoreML/weights/weight.bin` for `model`'s
 // streaming chunk encoder. Throws std::runtime_error on failure.
 CoremlPackageInfo generate_tinyasr_coreml_mlpackage(const TinyAsrModel & model,
-                                                    const std::string & package_dir);
+                                                    const std::string & package_dir,
+                                                    CoremlCancelFn cancel_fn = nullptr,
+                                                    void * cancel_ctx = nullptr);
 
-// Compute a deterministic hex digest identifying the model topology + weights
-// + schema version for persistent on-device `.mlmodelc` cache keying.
+// Compute a deterministic 64-hex SHA-256 digest identifying the model topology,
+// full GGUF file content, and schema version for persistent `.mlmodelc` caching.
 std::string tinyasr_coreml_cache_key(const TinyAsrModel & model,
                                      const std::string & model_path);
 

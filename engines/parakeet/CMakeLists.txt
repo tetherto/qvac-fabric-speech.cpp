@@ -1761,6 +1761,22 @@ if (PARAKEET_BUILD_TESTS)
     target_compile_options(test-tinyasr-fit PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     parakeet_apply_backend_defs(test-tinyasr-fit)
     parakeet_apply_ccache(test-tinyasr-fit)
+    if (PARAKEET_COREML)
+        find_library(PARAKEET_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+        find_library(PARAKEET_COREML_FRAMEWORK     CoreML     REQUIRED)
+        target_sources(test-tinyasr-fit PRIVATE
+            ${PARAKEET_COREML_OBJC_SOURCES}
+            ${PARAKEET_TINYASR_COREML_OBJC_SOURCES}
+            src/parakeet_coreml_path.cpp
+            src/coreml/parakeet_coreml_shape.cpp
+            src/coreml_exit.cpp)
+        set_source_files_properties(${PARAKEET_COREML_OBJC_SOURCES} ${PARAKEET_TINYASR_COREML_OBJC_SOURCES}
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+        target_compile_definitions(test-tinyasr-fit PRIVATE PARAKEET_USE_COREML)
+        parakeet_test_use_coreml_runtime(test-tinyasr-fit)
+        target_link_libraries(test-tinyasr-fit PRIVATE
+            ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
+    endif()
     parakeet_register_test(test-tinyasr-fit LABEL "unit")
 
     if (_qvp_moss_arms)
@@ -1804,7 +1820,8 @@ if (PARAKEET_BUILD_TESTS)
         target_include_directories(test-tinyasr-coreml PRIVATE src include ggml/include)
         parakeet_apply_backend_defs(test-tinyasr-coreml)
         parakeet_apply_ccache(test-tinyasr-coreml)
-        parakeet_register_test(test-tinyasr-coreml LABEL "fixture;coreml")
+        parakeet_register_test(test-tinyasr-coreml LABEL "fixture")
+        set_property(TEST test-tinyasr-coreml PROPERTY LABELS "fixture;coreml")
         set_property(TEST test-tinyasr-coreml PROPERTY SKIP_RETURN_CODE 77)
     endif()
 

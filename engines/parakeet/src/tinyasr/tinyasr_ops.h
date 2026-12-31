@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace parakeet::tinyasr::detail {
@@ -195,6 +196,9 @@ inline ggml_tensor * rel_pos_shift(ggml_context * ctx, ggml_tensor * pos_scores,
 // Compute Zipformer CompactRelPositionalEncoding table on host.
 // Returns [pos_dim, 2*T + left_context - 1] (ggml ne[0]=pos_dim, ne[1]=seq_len2).
 inline std::vector<float> compute_compact_rel_pos(int pos_dim, int T, int left_context) {
+    if (pos_dim < 2 || T <= 0 || left_context < 0) {
+        throw std::runtime_error("tinyasr: invalid compute_compact_rel_pos arguments");
+    }
     const int total = T + left_context;
     const int seq_len2 = 2 * T + left_context - 1;
     // Matches Zipformer2 CompactRelPositionalEncoding:
@@ -231,6 +235,9 @@ inline std::vector<float> compute_compact_rel_pos(int pos_dim, int T, int left_c
 // Returns [2*num_freqs, 2*T + left_context - 1] (ggml ne[0]=2*num_freqs, ne[1]=seq_len2).
 inline std::vector<float> compute_angular_freq_basis(int num_freqs, int T, int left_context,
                                                      double low_freq_factor = 0.001) {
+    if (num_freqs < 2 || T <= 0 || left_context < 0) {
+        throw std::runtime_error("tinyasr: invalid compute_angular_freq_basis arguments");
+    }
     constexpr double PI = 3.14159265358979323846;
     const double log_lo = std::log(low_freq_factor);
     const double log_hi = std::log(1.0 + low_freq_factor);

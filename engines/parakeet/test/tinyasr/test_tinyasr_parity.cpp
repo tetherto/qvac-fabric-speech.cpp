@@ -32,23 +32,34 @@ std::vector<float> read_f32_file(const std::string & path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("cannot open " + path);
     const std::streamsize sz = f.tellg();
+    if (sz < 0 || (sz % static_cast<std::streamsize>(sizeof(float))) != 0) {
+        throw std::runtime_error("invalid f32 byte size in " + path);
+    }
     f.seekg(0);
-    std::vector<float> v((size_t) sz / sizeof(float));
+    std::vector<float> v(static_cast<size_t>(sz) / sizeof(float));
     if (sz > 0 && !f.read(reinterpret_cast<char *>(v.data()), sz)) {
         throw std::runtime_error("short read on " + path);
+    }
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (!std::isfinite(v[i])) {
+            throw std::runtime_error("non-finite reference value in " + path + " at index " + std::to_string(i));
+        }
     }
     return v;
 }
 
 void report_and_check(const char * label, const std::vector<float> & ref, const std::vector<float> & got,
                       double min_cos, double max_rel_l2) {
-    if (ref.size() != got.size()) {
+    if (ref.size() != got.size() || ref.empty()) {
         throw std::runtime_error(std::string(label) + ": size mismatch ref=" +
                                  std::to_string(ref.size()) + " got=" + std::to_string(got.size()));
     }
     double dot = 0.0, nr = 0.0, ng = 0.0, sq_err = 0.0;
     float worst = 0.0f;
     for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+            throw std::runtime_error(std::string(label) + ": non-finite value at index " + std::to_string(i));
+        }
         const double d = (double) got[i] - (double) ref[i];
         dot += (double) got[i] * (double) ref[i];
         nr  += (double) ref[i] * (double) ref[i];
@@ -60,7 +71,7 @@ void report_and_check(const char * label, const std::vector<float> & ref, const 
     const double rel = std::sqrt(sq_err / std::max(nr, 1e-30));
     std::printf("[parity] %s: n=%zu cos=%.7f rel_l2=%.6g max_abs=%.6g\n",
                 label, ref.size(), cos, rel, worst);
-    if (cos < min_cos || rel > max_rel_l2) {
+    if (!std::isfinite(cos) || !std::isfinite(rel) || cos < min_cos || rel > max_rel_l2) {
         throw std::runtime_error(std::string(label) + ": parity gate failed");
     }
 }
@@ -92,12 +103,24 @@ int main(int argc, char ** argv) {
         std::ifstream mf(ref_dir + "/meta.txt");
         if (!mf) throw std::runtime_error("missing meta.txt in " + ref_dir);
         int t_fbank = 0, t_enc = 0, d_enc = 0, lang_id = 0, chunk_size = -1;
-        mf >> t_fbank >> t_enc >> d_enc >> lang_id >> chunk_size;
+        if (!(mf >> t_fbank >> t_enc >> d_enc >> lang_id >> chunk_size) ||
+            t_fbank <= 0 || t_enc <= 0 || d_enc <= 0 || lang_id < 0) {
+            throw std::runtime_error("malformed meta.txt in " + ref_dir);
+        }
 
         const auto ref_fbank = read_f32_file(ref_dir + "/fbank.f32");
         const auto ref_enc   = read_f32_file(ref_dir + "/encoder_out.f32");
+        if (ref_fbank.size() != static_cast<size_t>(t_fbank) * 80u) {
+            throw std::runtime_error("fbank.f32 element count does not match meta.txt");
+        }
+        if (ref_enc.size() != static_cast<size_t>(t_enc) * static_cast<size_t>(d_enc)) {
+            throw std::runtime_error("encoder_out.f32 element count does not match meta.txt");
+        }
 
         TinyAsrModel model(model_path, false, 4, backend);
+        if (d_enc != model.config().encoder_out_dim) {
+            throw std::runtime_error("meta.txt d_enc does not match model encoder_out_dim");
+        }
         std::printf("[parity] model=%s arch=%s backend=%s lang_id=%d chunk_size=%d\n",
                     model.config().name.c_str(),
                     model.config().arch == Arch::Zipformer ? "zipformer" : "zapformer",

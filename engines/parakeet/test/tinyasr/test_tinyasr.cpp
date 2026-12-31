@@ -2,16 +2,20 @@
 
 #include "parakeet/tinyasr.h"
 #include "tinyasr/tinyasr_cli.h"
+#include "tinyasr/tinyasr_coreml_mil.h"
 #include "tinyasr/tinyasr_decoder.h"
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_fbank.h"
 #include "tinyasr/tinyasr_model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -360,7 +364,7 @@ void test_error_handling_and_cli(const std::string & tmp_dir) {
     const char * argv[] = {
         "tinyasr", "--model", "m.gguf", "--audio", "a.wav",
         "--lang", "it", "--beam", "4", "--hotwords", "QVAC,Tether", "--hotword-score", "2.0",
-        "--stream", "--threads", "2", "--backend", "cpu"
+        "--stream", "--stream-chunk-ms", "320", "--threads", "2", "--backend", "cpu"
     };
     cli::CliArgs args;
     require(cli::parse_args((int) (sizeof(argv) / sizeof(argv[0])), argv, args), "cli parse_args");
@@ -370,9 +374,416 @@ void test_error_handling_and_cli(const std::string & tmp_dir) {
     require(args.request.beam_size == 4, "cli beam");
     require(args.request.hotwords.size() == 2 && args.request.hotwords[0] == "QVAC" && args.request.hotwords[1] == "Tether", "cli hotwords");
     require(std::fabs(args.request.hotword_score - 2.0f) < 1e-6f, "cli hotword_score");
-    require(args.stream, "cli stream");
+    require(args.stream && args.stream_chunk_ms == 320, "cli stream");
     require(args.options.n_threads == 2, "cli threads");
     require(args.options.backend == "cpu", "cli backend");
+
+    // Strict CLI parser must reject malformed/overflow numeric flags instead of coercing to 0.
+    auto expect_cli_throw = [](std::vector<const char *> bad_argv, const std::string & msg) {
+        bool ok_threw = false;
+        try {
+            cli::CliArgs a;
+            (void) cli::parse_args((int) bad_argv.size(), bad_argv.data(), a);
+        } catch (const std::exception &) {
+            ok_threw = true;
+        }
+        require(ok_threw, msg);
+    };
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--stream-chunk-ms", "134218" },
+                     "reject oversized --stream-chunk-ms");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--stream-chunk-ms", "5" },
+                     "reject too-small --stream-chunk-ms");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--beam", "abc" },
+                     "reject non-numeric --beam");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--beam", "0" },
+                     "reject zero --beam");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--hotword-score", "nan" },
+                     "reject NaN --hotword-score");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--hotword-score", "-1.0" },
+                     "reject negative --hotword-score");
+    expect_cli_throw({ "tinyasr", "--model", "m.gguf", "--audio", "a.wav", "--threads", "0" },
+                     "reject zero --threads");
+}
+
+void test_stream_lifetime_lifecycle_and_remainders(const std::string & zip_path, const std::string & zap_path) {
+    // 1. Stream outliving its Engine (shared ownership of Engine::Impl).
+    for (const std::string & path : { zip_path, zap_path }) {
+        std::unique_ptr<Stream> orphan;
+        {
+            Options opts;
+            opts.model_path = path;
+            opts.backend = "cpu";
+            opts.n_threads = 2;
+            Engine eng(opts);
+            orphan = eng.create_stream();
+        }
+        const auto pcm = make_test_pcm(8000);
+        orphan->accept_waveform(pcm.data(), pcm.size(), 16000);
+        const Result r1 = orphan->finalize(0.0f);
+        require(r1.encoder_frames > 0, "orphan stream finalize after Engine destroyed");
+
+        // Repeated finalize() returns cached result without double-flushing or throwing.
+        const Result r2 = orphan->finalize(0.0f);
+        require(r2.text == r1.text && r2.encoder_frames == r1.encoder_frames, "repeated finalize cached");
+
+        // accept_waveform() after finalize() must throw until reset().
+        bool threw = false;
+        try { orphan->accept_waveform(pcm.data(), 320, 16000); } catch (const std::exception &) { threw = true; }
+        require(threw, "accept_waveform after finalize must throw");
+
+        // Invalid tail_silence_s must throw.
+        orphan->reset();
+        orphan->accept_waveform(pcm.data(), 3200, 16000);
+        for (float bad_tail : { -0.1f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(), 31.0f }) {
+            bool bad_threw = false;
+            try { (void) orphan->finalize(bad_tail); } catch (const std::exception &) { bad_threw = true; }
+            require(bad_threw, "invalid tail_silence_s must throw");
+        }
+    }
+
+    // 2. Exhaustive final fbank remainder sweep with tail_silence_s = 0.0f for BOTH
+    //    Zipformer and Zapformer — specifically covers the 8-frame Zapformer OOB case
+    //    (80 ms = 1280 samples) and Zipformer multi-chunk tail drain boundaries!
+    for (const auto & [label, path] : std::vector<std::pair<std::string, std::string>>{
+             { "zipformer", zip_path }, { "zapformer", zap_path } }) {
+        Options opts;
+        opts.model_path = path;
+        opts.backend = "cpu";
+        opts.n_threads = 2;
+        Engine eng(opts);
+        auto stream = eng.create_stream();
+        // Sweep 1..60 fbank frames (160..9600 samples), covering <9, 8, 9, need-1, need, need+1..2*need.
+        for (int n_fb = 1; n_fb <= 60; ++n_fb) {
+            const auto pcm = make_test_pcm(static_cast<size_t>(n_fb) * 160u);
+            stream->reset();
+            stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+            const Result r = stream->finalize(0.0f);
+            if (n_fb >= 9) {
+                require(r.encoder_frames > 0, label + ": expected encoder_frames > 0 at n_fb=" + std::to_string(n_fb));
+            }
+            require(std::isfinite(r.mean_log_prob), label + ": finite mean_log_prob at n_fb=" + std::to_string(n_fb));
+        }
+    }
+    std::printf("[stream] lifetime, lifecycle, and 1..60 fbank remainder sweep PASSED\n");
+}
+
+void test_malformed_ggufs(const std::string & valid_zip_path, const std::string & valid_zap_path,
+                          const std::string & tmp_dir) {
+    auto clone_and_mutate = [&](const std::string & src, const std::string & name,
+                                auto && mutate_kv, auto && mutate_tensor) {
+        ggml_context * src_ctx = nullptr;
+        gguf_context * src_gf = gguf_init_from_file(src.c_str(), { false, &src_ctx });
+        require(src_gf && src_ctx, "open fixture for mutation");
+
+        gguf_context * dst_gf = gguf_init_empty();
+        gguf_set_kv(dst_gf, src_gf);
+        mutate_kv(dst_gf);
+
+        std::vector<tinyasr_fixtures::SynthTensor> tensors;
+        const int64_t nt = gguf_get_n_tensors(src_gf);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * tname = gguf_get_tensor_name(src_gf, i);
+            ggml_tensor * t = ggml_get_tensor(src_ctx, tname);
+            tinyasr_fixtures::SynthTensor st;
+            st.name = tname;
+            const int nd = ggml_n_dims(t);
+            for (int d = 0; d < nd; ++d) st.ne.push_back(t->ne[d]);
+            st.data.resize(static_cast<size_t>(ggml_nelements(t)));
+            std::memcpy(st.data.data(), t->data, st.data.size() * sizeof(float));
+            mutate_tensor(st);
+            tensors.push_back(std::move(st));
+        }
+        const std::string out_path = tmp_dir + "/" + name;
+        tinyasr_fixtures::write_gguf_file(out_path, dst_gf, tensors);
+        gguf_free(dst_gf);
+        gguf_free(src_gf);
+        ggml_free(src_ctx);
+
+        for (bool meta_only : { false, true }) {
+            bool threw = false;
+            try {
+                TinyAsrModel bad(out_path, false, 1, "cpu", meta_only);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            require(threw, "malformed GGUF '" + name + "' (meta_only=" + std::to_string(meta_only) + ") must throw");
+        }
+    };
+
+    auto noop_t = [](tinyasr_fixtures::SynthTensor &) {};
+    auto noop_kv = [](gguf_context *) {};
+
+    // 1. String array stored in integer array key (previously triggered ggml abort/UB).
+    clone_and_mutate(valid_zip_path, "bad-str-array.gguf",
+        [](gguf_context * gf) {
+            const char * bad[] = { "16", "32" };
+            gguf_set_arr_str(gf, "tinyasr.encoder_dim", bad, 2);
+        }, noop_t);
+
+    // 2. Short tinyasr.langs array (< n_langs).
+    clone_and_mutate(valid_zip_path, "bad-short-langs.gguf",
+        [](gguf_context * gf) {
+            const char * one[] = { "en" };
+            gguf_set_arr_str(gf, "tinyasr.langs", one, 1);
+        }, noop_t);
+
+    // 3. Zipformer pos_dim = 0.
+    clone_and_mutate(valid_zip_path, "bad-pos-dim.gguf",
+        [](gguf_context * gf) { gguf_set_val_u32(gf, "tinyasr.pos_dim", 0); }, noop_t);
+
+    // 4. Zapformer num_freqs = 1 (< 2).
+    clone_and_mutate(valid_zap_path, "bad-num-freqs.gguf",
+        [](gguf_context * gf) { gguf_set_val_u32(gf, "tinyasr.num_freqs", 1); }, noop_t);
+
+    // 5. Mismatched join.out.weight rows (< vocab_size).
+    clone_and_mutate(valid_zip_path, "bad-join-out-shape.gguf", noop_kv,
+        [](tinyasr_fixtures::SynthTensor & st) {
+            if (st.name == "join.out.weight") {
+                st.ne = { 16, 8 };
+                st.data.assign(16 * 8, 0.0f);
+            }
+        });
+
+    // 6. decoder_dim not divisible by 4 when context_size > 1.
+    clone_and_mutate(valid_zip_path, "bad-dec-dim.gguf",
+        [](gguf_context * gf) { gguf_set_val_u32(gf, "tinyasr.decoder_dim", 14); }, noop_t);
+
+    // 7. Short tdt_durations (< num_durations).
+    clone_and_mutate(valid_zap_path, "bad-tdt-durs.gguf",
+        [](gguf_context * gf) {
+            const int32_t d[] = { 0, 1 };
+            gguf_set_arr_data(gf, "tinyasr.tdt_durations", GGUF_TYPE_INT32, d, 2);
+        }, noop_t);
+
+    // 8. Truncated valid GGUF (tensor data extends past EOF).
+    {
+        std::ifstream in(valid_zip_path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        require(bytes.size() > 1024, "fixture size");
+        bytes.resize(bytes.size() - 512);
+        const std::string trunc_path = tmp_dir + "/bad-truncated.gguf";
+        std::ofstream out(trunc_path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        bool threw = false;
+        try {
+            TinyAsrModel bad(trunc_path, false, 1, "cpu", false);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        require(threw, "truncated GGUF must throw");
+    }
+
+    std::printf("[validation] 8 malformed GGUF cases rejected cleanly\n");
+}
+
+void test_tdt_beam_exact_and_multilingual_hotwords(const std::string & valid_zap_path,
+                                                   const std::string & tmp_dir) {
+    // Helper: clone synthetic Zapformer GGUF with custom joiner/decoder weights and tokens.
+    auto write_custom_zap = [&](const std::string & out_path,
+                                auto && mutate_kv,
+                                auto && mutate_tensor) {
+        ggml_context * src_ctx = nullptr;
+        gguf_context * src_gf = gguf_init_from_file(valid_zap_path.c_str(), { false, &src_ctx });
+        require(src_gf && src_ctx, "open zap fixture");
+        gguf_context * dst_gf = gguf_init_empty();
+        gguf_set_kv(dst_gf, src_gf);
+        mutate_kv(dst_gf);
+
+        std::vector<tinyasr_fixtures::SynthTensor> tensors;
+        const int64_t nt = gguf_get_n_tensors(src_gf);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * tname = gguf_get_tensor_name(src_gf, i);
+            ggml_tensor * t = ggml_get_tensor(src_ctx, tname);
+            tinyasr_fixtures::SynthTensor st;
+            st.name = tname;
+            const int nd = ggml_n_dims(t);
+            for (int d = 0; d < nd; ++d) st.ne.push_back(t->ne[d]);
+            st.data.resize(static_cast<size_t>(ggml_nelements(t)));
+            std::memcpy(st.data.data(), t->data, st.data.size() * sizeof(float));
+            mutate_tensor(st);
+            tensors.push_back(std::move(st));
+        }
+        tinyasr_fixtures::write_gguf_file(out_path, dst_gf, tensors);
+        gguf_free(dst_gf);
+        gguf_free(src_gf);
+        ggml_free(src_ctx);
+    };
+
+    // 1. TDT beam test A: competing skip_frames (d=1 vs d=2) must NOT be merged prematurely
+    //    even though both share identical token sequence {16}, AND honest duration scoring
+    //    must let the d=2 branch skip a high-entropy trap frame at t=1 and beat d=1!
+    {
+        const std::string p = tmp_dir + "/tdt-skip-beam.gguf";
+        write_custom_zap(p, [](gguf_context *) {}, [](tinyasr_fixtures::SynthTensor & st) {
+            if (st.name == "dec.emb.weight" || st.name == "dec.conv.weight" ||
+                st.name == "dec.c2.dw.weight" || st.name == "dec.c2.dw.bias" ||
+                st.name == "dec.c2.in.weight" || st.name == "dec.c2.in.bias" ||
+                st.name == "dec.c2.out.weight" || st.name == "lang_dec.weight" ||
+                st.name == "join.dec.weight" || st.name == "join.dec.bias" ||
+                st.name == "join.enc.bias" || st.name == "join.out.bias" ||
+                st.name == "join.dur.bias") {
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+            } else if (st.name == "join.enc.weight") {
+                // ne = {32, 16}: pass through enc_out[0..1] -> join[0..1]
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+                st.data[0 * 32 + 0] = 1.0f;
+                st.data[1 * 32 + 1] = 1.0f;
+            } else if (st.name == "join.out.weight") {
+                // ne = {16, vocab=48}:
+                // - h[0] > 0 (frame 0): strongly prefer token 16 ("▁hello")
+                // - h[1] > 0 (frame 1 trap): near-uniform high-entropy logits where token 17 ("▁world")
+                //   barely edges out blank (+0.1 vs 0.0 -> log_p ~ -3.4), so greedy emits token 17 at t=1
+                //   while beam=4's d=2 (skip=1) branch skips frame 1 at zero cost and emits only token 16!
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+                st.data[16 * 16 + 0] = 12.0f;
+                st.data[17 * 16 + 1] = 0.1f;
+            } else if (st.name == "join.dur.weight") {
+                // ne = {16, 5}: when h[0] > 0, d=1 gets +10.1 and d=2 gets +10.0 (nearly tied!).
+                // When h[1] > 0 (frame 1 trap), d=1 barely edges out d=0 (+0.05 vs 0.0 -> log_p ~ -1.57)
+                // so greedy emits token 17 once and advances instead of looping at d=0.
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+                st.data[1 * 16 + 0] = 10.1f;
+                st.data[2 * 16 + 0] = 10.0f;
+                st.data[1 * 16 + 1] = 0.05f;
+            }
+        });
+        TinyAsrModel model(p, false, 1, "cpu");
+        // Two encoder frames (T=2, D=32): frame 0 activates h[0]~1; frame 1 activates h[1]~1 (trap).
+        std::vector<float> enc(2 * 32, 0.0f);
+        enc[0 * 32 + 0] = 5.0f;
+        enc[1 * 32 + 1] = 5.0f;
+
+        // Beam=1 (greedy) commits to d=1 at t=0, lands on trap frame t=1, and emits token 17.
+        TransducerDecoder dec_g(model, 0, /*beam=*/1, /*max_sym=*/4);
+        require(dec_g.decode_frames(enc.data(), 2), "greedy decode");
+        Result rg;
+        dec_g.extract_result(rg, true);
+
+        // Beam=4 keeps both (tokens={16}, skip=0) and (tokens={16}, skip=1) after t=0,
+        // so the skip=1 branch skips trap frame t=1 and wins with ONLY token 16!
+        TransducerDecoder dec_b(model, 0, /*beam=*/4, /*max_sym=*/4);
+        require(dec_b.decode_frames(enc.data(), 2), "beam decode");
+        Result rb;
+        dec_b.extract_result(rb, true);
+
+        require(rg.tokens.size() == 2 && rg.tokens[0].id == 16 && rg.tokens[1].id == 17,
+                "greedy d=1 should fall into trap frame t=1 and emit token 17");
+        require(rb.tokens.size() == 1 && rb.tokens[0].id == 16 && rb.tokens[0].frame == 0,
+                "TDT beam must keep d=2 branch and skip trap frame t=1");
+    }
+
+    // 2. TDT beam test B: blank CANNOT receive d=0 score while advancing by d=1.
+    //    Set blank tok_logit=+1.0, token 16 tok_logit=0.0, d=0 dur_logit=+12.0, d=1 dur_logit=-4.0.
+    //    Valid blank must use d=1 (score ~ -16.0), whereas token 16 can use d=0 (score ~ -1.3)
+    //    or d=1. So on frame 0 with max_sym=2, token 16 MUST emit at d=0!
+    {
+        const std::string p = tmp_dir + "/tdt-blank-dur-honesty.gguf";
+        write_custom_zap(p, [](gguf_context *) {}, [](tinyasr_fixtures::SynthTensor & st) {
+            if (st.name.rfind("dec.", 0) == 0 || st.name == "lang_dec.weight" ||
+                st.name.rfind("join.", 0) == 0) {
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+            }
+            if (st.name == "join.out.bias") {
+                for (float & v : st.data) v = -20.0f;
+                st.data[0] = 1.0f;   // blank slightly preferred in token logits alone
+                st.data[16] = 0.0f;  // token 16 ("▁hello")
+            } else if (st.name == "join.dur.bias") {
+                st.data = { 12.0f, -4.0f, -20.0f, -20.0f, -20.0f };
+            }
+        });
+        TinyAsrModel model(p, false, 1, "cpu");
+        std::vector<float> enc(1 * 32, 0.0f);
+        TransducerDecoder dec(model, 0, /*beam=*/4, /*max_sym=*/2);
+        require(dec.decode_frames(enc.data(), 1), "tdt blank honesty decode");
+        Result r;
+        dec.extract_result(r, true);
+        // Token 16 at d=0 (twice up to max_sym=2) beats blank at d=1 (~-16) by >10 nats!
+        require(r.tokens.size() == 2 && r.tokens[0].id == 16 && r.tokens[1].id == 16 &&
+                r.tokens[0].frame == 0 && r.tokens[1].frame == 0,
+                "TDT beam must score blank with d>=1 and expand non-blank d=0 on same frame");
+    }
+
+    // 3. Multilingual duplicate-piece hotwords + incomplete prefix rollback on finalize() vs partial().
+    {
+        const std::string p = tmp_dir + "/tdt-multilang-hw.gguf";
+        write_custom_zap(p,
+            [](gguf_context * gf) {
+                // Put "▁ciao" (same spelling) in BOTH block 0 (id 18) and lang 1 block (id 32)!
+                auto toks = tinyasr_fixtures::make_synth_tokens(16, 16, 2);
+                toks[18] = "\xE2\x96\x81" "ciao"; // duplicate piece in block 0
+                toks[32] = "\xE2\x96\x81" "ciao"; // identical piece in lang 1 block
+                std::vector<const char *> ptrs;
+                for (const auto & s : toks) ptrs.push_back(s.c_str());
+                gguf_set_arr_str(gf, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+            },
+            [](tinyasr_fixtures::SynthTensor & st) {
+                if (st.name.rfind("dec.", 0) == 0 || st.name == "lang_dec.weight" ||
+                    st.name.rfind("join.", 0) == 0) {
+                    std::fill(st.data.begin(), st.data.end(), 0.0f);
+                }
+                if (st.name == "join.out.bias") {
+                    for (float & v : st.data) v = -20.0f;
+                    st.data[0]  = 0.2f;  // blank slightly ahead of token 16 without hotword
+                    st.data[16] = 0.0f;  // "▁hello" (incomplete prefix of "hello world")
+                } else if (st.name == "join.dur.bias") {
+                    st.data = { -20.0f, 10.0f, -20.0f, -20.0f, -20.0f };
+                }
+            });
+        TinyAsrModel model(p, false, 1, "cpu");
+        // lang 1 has first_block_all=true -> BOTH id 18 and id 32 are allowed!
+        const auto allowed = model.allowed_token_ids(1);
+        HotwordTrie trie;
+        trie.build(model.config(), allowed, { "ciao" }, 2.0f);
+        float p0 = 0.0f, d0 = 0.0f;
+        (void) trie.step(0, 18, p0, d0);
+        float p1 = 0.0f, d1 = 0.0f;
+        (void) trie.step(0, 32, p1, d1);
+        require(std::fabs(d0 - 2.0f) < 1e-6f && std::fabs(d1 - 2.0f) < 1e-6f,
+                "multilingual HotwordTrie must boost ALL equivalent allowed token IDs");
+
+        // Incomplete hotword prefix "hello" (from "hello world"):
+        // On partial(), provisional bonus (+3.0) lifts "▁hello" above blank;
+        // on finalize(), uncommitted hw_pending is stripped so blank wins!
+        std::vector<float> enc(1 * 32, 0.0f);
+        TransducerDecoder dec(model, 0, /*beam=*/4, /*max_sym=*/2, { "hello world" }, 3.0f);
+        require(dec.decode_frames(enc.data(), 1), "hw prefix decode");
+        Result r_partial, r_final;
+        dec.extract_result(r_partial, /*finalized=*/false);
+        dec.extract_result(r_final, /*finalized=*/true);
+        require(r_partial.tokens.size() == 1 && r_partial.tokens[0].id == 16,
+                "partial() should keep provisional hotword prefix");
+        require(r_final.tokens.empty(),
+                "finalize() must strip uncommitted partial hotword bonus");
+    }
+
+    std::printf("[decoder] exact TDT beam + multilingual hotwords + prefix rollback PASSED\n");
+}
+
+void test_cancellation_and_fp16_rounding(const std::string & zip_path) {
+    // 1. IEEE-754 f32 -> f16 subnormal RNE rounding & NaN rejection.
+    const float kSubMin = std::ldexp(1.0f, -24); // smallest positive f16 subnormal (0x0001)
+    require(tinyasr_f32_to_f16(0.0f) == 0x0000, "f16 +0");
+    require(tinyasr_f32_to_f16(0.5f * kSubMin) == 0x0000, "f16 0.5*submin ties to even (0)");
+    require(tinyasr_f32_to_f16(1.25f * kSubMin) == 0x0001, "f16 1.25*submin rounds to 0x0001");
+    require(tinyasr_f32_to_f16(1.5f * kSubMin) == 0x0002, "f16 1.5*submin ties to even (2)");
+    require(tinyasr_f32_to_f16(2.5f * kSubMin) == 0x0002, "f16 2.5*submin ties to even (2)");
+    require(tinyasr_f32_to_f16(3.5f * kSubMin) == 0x0004, "f16 3.5*submin ties to even (4)");
+    require(tinyasr_f32_to_f16(-1.25f * kSubMin) == 0x8001, "f16 -1.25*submin");
+    require(tinyasr_f32_to_f16(100000.0f) == 0x7BFF, "f16 overflow clamps to +65504");
+    bool nan_threw = false;
+    try { (void) tinyasr_f32_to_f16(std::numeric_limits<float>::quiet_NaN(), /*reject_nan=*/true); }
+    catch (const std::exception &) { nan_threw = true; }
+    require(nan_threw, "f16 reject_nan must throw on NaN");
+
+    // 2. Decoder cancellation polling.
+    TinyAsrModel model(zip_path, false, 1, "cpu");
+    TransducerDecoder dec(model, 0, 2, 4);
+    std::vector<float> enc(4 * model.config().encoder_out_dim, 0.0f);
+    std::atomic<uint64_t> cancel_gen{ 1 };
+    require(!dec.decode_frames(enc.data(), 4, &cancel_gen, 0), "decoder cancel_gen polling");
+    std::printf("[fp16+cancel] IEEE-754 subnormal RNE + cancellation PASSED\n");
 }
 
 } // namespace
@@ -393,6 +804,10 @@ int main() {
         test_zapformer_unit_and_streaming(zap_path);
         test_hotwords_logprobs_and_hardening(zip_path);
         test_error_handling_and_cli(tmp.string());
+        test_stream_lifetime_lifecycle_and_remainders(zip_path, zap_path);
+        test_malformed_ggufs(zip_path, zap_path, tmp.string());
+        test_tdt_beam_exact_and_multilingual_hotwords(zap_path, tmp.string());
+        test_cancellation_and_fp16_rounding(zip_path);
 
         fs::remove_all(tmp);
         std::printf("test-tinyasr: ALL PASSED\n");

@@ -141,53 +141,66 @@ void HotwordTrie::build(const ModelConfig & cfg, const std::vector<int32_t> & al
     score = (std::isfinite(score_bonus) && score_bonus > 0.0f) ? score_bonus : 0.0f;
     if (hotwords.empty() || score <= 0.0f) return;
 
-    // Build piece -> token_id lookup over allowed emittable tokens (SentencePiece U+2581 space).
-    std::unordered_map<std::string, int32_t> piece_to_id;
+    // Build piece -> all allowed equivalent token IDs (multilingual packs with
+    // first_block_all can have identical spellings in block 0 and lang block k).
+    std::unordered_map<std::string, std::vector<int32_t>> piece_to_ids;
     size_t max_piece_len = 0;
-    piece_to_id.reserve(allowed_ids.size() * 2);
+    piece_to_ids.reserve(allowed_ids.size() * 2);
     for (int32_t tid : allowed_ids) {
         if (tid == cfg.blank_id || tid < 0 || tid >= cfg.vocab_size) continue;
         const std::string & p = cfg.tokens[(size_t) tid];
         if (p.empty() || (tid == 12 && p == "\"")) continue;
-        piece_to_id.emplace(p, tid);
+        piece_to_ids[p].push_back(tid);
         if (p.size() > max_piece_len) max_piece_len = p.size();
     }
-    if (piece_to_id.empty()) return;
+    if (piece_to_ids.empty()) return;
 
-    auto tokenize_greedy = [&](const std::string & sp_str) -> std::vector<int32_t> {
-        std::vector<int32_t> ids;
+    auto tokenize_greedy = [&](const std::string & sp_str) -> std::vector<const std::vector<int32_t> *> {
+        std::vector<const std::vector<int32_t> *> seq;
         size_t pos = 0;
         while (pos < sp_str.size()) {
             const size_t max_l = std::min(max_piece_len, sp_str.size() - pos);
-            int32_t found = -1;
+            const std::vector<int32_t> * found = nullptr;
             size_t found_len = 0;
             for (size_t l = max_l; l >= 1; --l) {
-                auto it = piece_to_id.find(sp_str.substr(pos, l));
-                if (it != piece_to_id.end()) {
-                    found = it->second;
+                auto it = piece_to_ids.find(sp_str.substr(pos, l));
+                if (it != piece_to_ids.end()) {
+                    found = &it->second;
                     found_len = l;
                     break;
                 }
             }
-            if (found < 0) return {};
-            ids.push_back(found);
+            if (!found || found->empty()) return {};
+            seq.push_back(found);
             pos += found_len;
         }
-        return ids;
+        return seq;
     };
 
-    auto insert_seq = [&](const std::vector<int32_t> & seq) {
+    auto insert_seq = [&](const std::vector<const std::vector<int32_t> *> & seq) {
         if (seq.empty()) return;
         int cur = 0;
-        for (int32_t tid : seq) {
+        for (const std::vector<int32_t> * tids : seq) {
+            // All equivalent IDs for this spelling share one child state.
             int nxt = -1;
-            for (const auto & kv : nodes[(size_t) cur].next) {
-                if (kv.first == tid) { nxt = kv.second; break; }
+            for (int32_t tid : *tids) {
+                for (const auto & kv : nodes[(size_t) cur].next) {
+                    if (kv.first == tid) { nxt = kv.second; break; }
+                }
+                if (nxt >= 0) break;
             }
             if (nxt < 0) {
                 nxt = (int) nodes.size();
-                nodes[(size_t) cur].next.emplace_back(tid, nxt);
                 nodes.push_back(HotwordNode{});
+            }
+            for (int32_t tid : *tids) {
+                bool exists = false;
+                for (const auto & kv : nodes[(size_t) cur].next) {
+                    if (kv.first == tid) { exists = true; break; }
+                }
+                if (!exists) {
+                    nodes[(size_t) cur].next.emplace_back(tid, nxt);
+                }
             }
             cur = nxt;
         }
@@ -265,6 +278,14 @@ int HotwordTrie::step(int state, int32_t token_id, float & pending, float & delt
         }
     }
     return 0;
+}
+
+float HotwordTrie::preview_delta(int state, int32_t token_id, float pending) const noexcept {
+    if (empty()) return 0.0f;
+    float tmp_pending = pending;
+    float delta = 0.0f;
+    (void) step(state, token_id, tmp_pending, delta);
+    return delta;
 }
 
 float HotwordTrie::lookup_bonus(int state, int32_t token_id) const noexcept {
@@ -505,19 +526,29 @@ void TransducerDecoder::project_encoder(const float * enc_out, int n_frames, std
     }
 }
 
-void TransducerDecoder::decode_frames(const float * enc_out, int n_frames) {
-    if (!enc_out || n_frames <= 0) return;
+bool TransducerDecoder::decode_frames(const float * enc_out, int n_frames,
+                                      const std::atomic<uint64_t> * cancel_gen,
+                                      uint64_t start_gen) {
+    if (!enc_out || n_frames <= 0) return true;
+    if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+        return false;
+    }
     std::vector<float> enc_proj;
     project_encoder(enc_out, n_frames, enc_proj);
-    if (beam_size_ <= 1) {
-        decode_greedy(enc_proj, n_frames);
-    } else {
-        decode_beam(enc_proj, n_frames);
+    if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+        return false;
     }
-    global_frame_ += n_frames;
+    const bool ok = (beam_size_ <= 1)
+        ? decode_greedy(enc_proj, n_frames, cancel_gen, start_gen)
+        : decode_beam(enc_proj, n_frames, cancel_gen, start_gen);
+    if (ok) {
+        global_frame_ += n_frames;
+    }
+    return ok;
 }
 
-void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n_frames) {
+bool TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n_frames,
+                                      const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen) {
     const auto & cfg = model_.config();
     const auto & dj = model_.dj();
     const int J = cfg.joiner_dim;
@@ -531,14 +562,20 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
     hyp.skip_frames = 0;
 
     while (t < n_frames) {
+        if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+            return false;
+        }
         const float * ep = enc_proj.data() + (size_t) t * (size_t) J;
         int emitted = 0;
         while (true) {
+            if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+                return false;
+            }
             for (int j = 0; j < J; ++j) {
                 h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
             }
 
-            // Compute logits over packed allowed vocabulary rows, then argmax with optional hotword bias.
+            // Compute logits over packed allowed vocabulary rows, then argmax with exact hotword delta.
             matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
             int32_t best_id = cfg.blank_id;
             size_t best_idx = 0;
@@ -550,7 +587,7 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                 if (v > max_l) max_l = v;
                 const int32_t tid = allowed_ids_[i];
                 const float biased = (use_hw && tid != cfg.blank_id)
-                                         ? (v + hotwords_.lookup_bonus(hyp.hw_state, tid))
+                                         ? (v + hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending))
                                          : v;
                 if (biased > best_score) {
                     best_score = biased;
@@ -573,11 +610,11 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                     break;
                 }
                 const float lp = token_logp();
+                float hw_delta = 0.0f;
                 if (use_hw) {
-                    float delta = 0.0f;
-                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, delta);
+                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, hw_delta);
                 }
-                hyp.log_prob += lp;
+                hyp.log_prob += lp + hw_delta;
                 advance_hypothesis(hyp, best_id, global_frame_ + t, lp);
                 if (++emitted >= max_symbols_per_step_) {
                     ++t;
@@ -600,11 +637,11 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
                     break;
                 }
                 const float lp = token_logp();
+                float hw_delta = 0.0f;
                 if (use_hw) {
-                    float delta = 0.0f;
-                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, delta);
+                    hyp.hw_state = hotwords_.step(hyp.hw_state, best_id, hyp.hw_pending, hw_delta);
                 }
-                hyp.log_prob += lp;
+                hyp.log_prob += lp + hw_delta;
                 advance_hypothesis(hyp, best_id, global_frame_ + t, lp);
                 if (step > 0) {
                     t += step;
@@ -621,28 +658,56 @@ void TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
     if (t > n_frames) {
         hyp.skip_frames = t - n_frames;
     }
+    return true;
 }
 
-void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_frames) {
+bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_frames,
+                                    const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen) {
     const auto & cfg = model_.config();
     const auto & dj = model_.dj();
     const int J = cfg.joiner_dim;
     const bool tdt = cfg.is_tdt();
     const int B = beam_size_;
     const size_t n_allowed = allowed_ids_.size();
+    const bool use_hw = !hotwords_.empty();
+
+    struct BeamKey {
+        std::vector<int32_t> tokens;
+        int skip_frames = 0;
+        bool operator<(const BeamKey & o) const noexcept {
+            if (skip_frames != o.skip_frames) return skip_frames < o.skip_frames;
+            return tokens < o.tokens;
+        }
+    };
+
+    struct TransitionCand {
+        size_t hyp_idx = 0;
+        int32_t tid = 0;
+        float tok_lp = 0.0f;
+        float dur_lp = 0.0f;
+        float hw_delta = 0.0f;
+        float total_score = 0.0f;
+        int step = 1; // 0 = stay at frame t (TDT non-blank), >= 1 = advance `step` frames
+    };
 
     std::vector<float> h((size_t) J);
     std::vector<float> logits(n_allowed);
     std::vector<float> dur_logits((size_t) std::max(0, cfg.num_durations));
+    std::vector<float> dur_lps((size_t) std::max(0, cfg.num_durations));
+    std::vector<size_t> top_idx(n_allowed);
 
     for (int t = 0; t < n_frames; ++t) {
+        if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+            return false;
+        }
         const float * ep = enc_proj.data() + (size_t) t * (size_t) J;
-        std::map<std::vector<int32_t>, Hypothesis> next_map;
+        std::map<BeamKey, Hypothesis> next_map;
 
-        auto insert_or_merge = [&](Hypothesis && cand) {
-            auto it = next_map.find(cand.tokens);
+        auto insert_next = [&](Hypothesis && cand) {
+            BeamKey key{ cand.tokens, cand.skip_frames };
+            auto it = next_map.find(key);
             if (it == next_map.end()) {
-                next_map.emplace(cand.tokens, std::move(cand));
+                next_map.emplace(std::move(key), std::move(cand));
             } else {
                 const float merged = log_add_exp(it->second.log_prob, cand.log_prob);
                 if (cand.log_prob > it->second.log_prob) {
@@ -652,103 +717,193 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
             }
         };
 
+        std::vector<Hypothesis> cur_t;
+        cur_t.reserve(hyps_.size());
         for (const Hypothesis & hyp : hyps_) {
             if (hyp.skip_frames > 0) {
                 Hypothesis carried = hyp;
                 carried.skip_frames -= 1;
-                insert_or_merge(std::move(carried));
-                continue;
+                insert_next(std::move(carried));
+            } else {
+                cur_t.push_back(hyp);
             }
+        }
 
-            for (int j = 0; j < J; ++j) {
-                h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
+        const int max_steps = tdt ? max_symbols_per_step_ : 1;
+        for (int sym_step = 0; sym_step < max_steps && !cur_t.empty(); ++sym_step) {
+            if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
+                return false;
             }
+            const bool is_last_step = (sym_step + 1 == max_steps);
+            std::vector<TransitionCand> advance_cands;
+            std::vector<TransitionCand> same_frame_cands;
+            advance_cands.reserve(cur_t.size() * (size_t) B * (tdt ? (size_t) cfg.num_durations : 1u));
 
-            matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
-            float max_l = -std::numeric_limits<float>::infinity();
-            for (size_t i = 0; i < n_allowed; ++i) {
-                if (logits[i] > max_l) max_l = logits[i];
-            }
-            double sum_exp = 0.0;
-            for (size_t i = 0; i < n_allowed; ++i) {
-                sum_exp += std::exp((double) (logits[i] - max_l));
-            }
-            const float lse = max_l + (float) std::log(sum_exp);
-
-            // Best duration log-probs for TDT
-            int best_dur_step = 1;
-            int best_blank_step = 1;
-            float best_dur_lp = 0.0f;
-            float best_blank_lp = 0.0f;
-            if (tdt) {
-                float max_d = -std::numeric_limits<float>::infinity();
-                for (int d = 0; d < cfg.num_durations; ++d) {
-                    const float dv = dj.join_dur_b[(size_t) d] +
-                                     dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h.data(), J);
-                    dur_logits[(size_t) d] = dv;
-                    if (dv > max_d) max_d = dv;
+            for (size_t hi = 0; hi < cur_t.size(); ++hi) {
+                const Hypothesis & hyp = cur_t[hi];
+                for (int j = 0; j < J; ++j) {
+                    h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
                 }
-                double d_sum = 0.0;
-                for (int d = 0; d < cfg.num_durations; ++d) {
-                    d_sum += std::exp((double) (dur_logits[(size_t) d] - max_d));
-                }
-                const float d_lse = max_d + (float) std::log(d_sum);
 
-                best_dur_lp = -std::numeric_limits<float>::infinity();
-                best_blank_lp = -std::numeric_limits<float>::infinity();
-                for (int d = 0; d < cfg.num_durations; ++d) {
-                    const float lp = dur_logits[(size_t) d] - d_lse;
-                    const int step = cfg.tdt_durations[(size_t) d];
-                    if (lp > best_dur_lp) {
-                        best_dur_lp = lp;
-                        best_dur_step = step;
+                matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
+                float max_l = -std::numeric_limits<float>::infinity();
+                for (size_t i = 0; i < n_allowed; ++i) {
+                    if (logits[i] > max_l) max_l = logits[i];
+                }
+                double sum_exp = 0.0;
+                for (size_t i = 0; i < n_allowed; ++i) {
+                    sum_exp += std::exp((double) (logits[i] - max_l));
+                }
+                const float lse = max_l + (float) std::log(sum_exp);
+
+                if (tdt) {
+                    float max_d = -std::numeric_limits<float>::infinity();
+                    for (int d = 0; d < cfg.num_durations; ++d) {
+                        const float dv = dj.join_dur_b[(size_t) d] +
+                                         dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h.data(), J);
+                        dur_logits[(size_t) d] = dv;
+                        if (dv > max_d) max_d = dv;
                     }
-                    if (step >= 1 && lp > best_blank_lp) {
-                        best_blank_lp = lp;
-                        best_blank_step = step;
+                    double d_sum = 0.0;
+                    for (int d = 0; d < cfg.num_durations; ++d) {
+                        d_sum += std::exp((double) (dur_logits[(size_t) d] - max_d));
+                    }
+                    const float d_lse = max_d + (float) std::log(d_sum);
+                    for (int d = 0; d < cfg.num_durations; ++d) {
+                        dur_lps[(size_t) d] = dur_logits[(size_t) d] - d_lse;
                     }
                 }
+
+                // Pick top-B candidate tokens by exact hotword-adjusted score.
+                std::iota(top_idx.begin(), top_idx.end(), 0);
+                const size_t k = std::min<size_t>((size_t) B, n_allowed);
+                auto rank_tok = [&](size_t idx) -> float {
+                    const int32_t tid = allowed_ids_[idx];
+                    const float delta = (use_hw && tid != cfg.blank_id)
+                                            ? hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending)
+                                            : 0.0f;
+                    return logits[idx] + delta;
+                };
+                std::partial_sort(top_idx.begin(), top_idx.begin() + (ptrdiff_t) k, top_idx.end(),
+                                  [&](size_t a, size_t b) { return rank_tok(a) > rank_tok(b); });
+
+                // Ensure blank_id is always evaluated so the beam always has an advancing transition.
+                bool has_blank = false;
+                size_t blank_pos = n_allowed;
+                for (size_t ci = 0; ci < k; ++ci) {
+                    if (allowed_ids_[top_idx[ci]] == cfg.blank_id) { has_blank = true; break; }
+                }
+                if (!has_blank) {
+                    for (size_t i = k; i < n_allowed; ++i) {
+                        if (allowed_ids_[top_idx[i]] == cfg.blank_id) { blank_pos = i; break; }
+                    }
+                }
+
+                auto emit_tok = [&](size_t idx) {
+                    const int32_t tid = allowed_ids_[idx];
+                    const float tok_lp = logits[idx] - lse;
+                    const float hw_delta = (use_hw && tid != cfg.blank_id)
+                                               ? hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending)
+                                               : 0.0f;
+                    if (!tdt) {
+                        advance_cands.push_back({ hi, tid, tok_lp, 0.0f, hw_delta,
+                                                  hyp.log_prob + tok_lp + hw_delta, 1 });
+                        return;
+                    }
+                    for (int d = 0; d < cfg.num_durations; ++d) {
+                        const int step = cfg.tdt_durations[(size_t) d];
+                        if (tid == cfg.blank_id && step < 1) continue; // TDT blank must advance >= 1 frame
+                        const float dlp = dur_lps[(size_t) d];
+                        const float total = hyp.log_prob + tok_lp + dlp + hw_delta;
+                        if (step == 0 && !is_last_step) {
+                            same_frame_cands.push_back({ hi, tid, tok_lp, dlp, hw_delta, total, 0 });
+                        } else {
+                            // Guardrail: at max_symbols_per_step, a d==0 non-blank advances 1 frame.
+                            advance_cands.push_back({ hi, tid, tok_lp, dlp, hw_delta, total, std::max(1, step) });
+                        }
+                    }
+                };
+
+                for (size_t ci = 0; ci < k; ++ci) emit_tok(top_idx[ci]);
+                if (!has_blank && blank_pos < n_allowed) emit_tok(top_idx[blank_pos]);
             }
 
-            // Pick top-B token indices from allowed_ids_ (including hotword bonus for ranking).
-            const bool use_hw = !hotwords_.empty();
-            std::vector<size_t> top_idx(n_allowed);
-            std::iota(top_idx.begin(), top_idx.end(), 0);
-            const size_t k = std::min<size_t>((size_t) B, n_allowed);
-            std::partial_sort(top_idx.begin(), top_idx.begin() + (ptrdiff_t) k, top_idx.end(),
-                              [&](size_t a, size_t b) {
-                                  const float sa = logits[a] + (use_hw && allowed_ids_[a] != cfg.blank_id
-                                                                    ? hotwords_.lookup_bonus(hyp.hw_state, allowed_ids_[a])
-                                                                    : 0.0f);
-                                  const float sb = logits[b] + (use_hw && allowed_ids_[b] != cfg.blank_id
-                                                                    ? hotwords_.lookup_bonus(hyp.hw_state, allowed_ids_[b])
-                                                                    : 0.0f);
-                                  return sa > sb;
-                              });
+            // Rank complete transition scores before pruning & running decoder projections.
+            auto cmp_cand = [](const TransitionCand & a, const TransitionCand & b) {
+                return a.total_score > b.total_score;
+            };
+            const size_t adv_limit = std::min<size_t>(advance_cands.size(), (size_t) B * 2u);
+            if (advance_cands.size() > adv_limit) {
+                std::partial_sort(advance_cands.begin(), advance_cands.begin() + (ptrdiff_t) adv_limit,
+                                  advance_cands.end(), cmp_cand);
+                advance_cands.resize(adv_limit);
+            }
 
-            const bool blank_is_top = (k > 0 && allowed_ids_[top_idx[0]] == cfg.blank_id);
-            for (size_t ci = 0; ci < k; ++ci) {
-                const size_t idx = top_idx[ci];
-                const int32_t tid = allowed_ids_[idx];
-                const float tok_lp = logits[idx] - lse;
+            // Track best advancing score so we don't chase wildly uncompetitive d==0 branches.
+            float worst_kept_adv = -std::numeric_limits<float>::infinity();
+            std::map<std::pair<size_t, int32_t>, Hypothesis> advanced_cache;
+            auto make_advanced = [&](size_t hi, int32_t tid, float tok_lp) -> const Hypothesis & {
+                auto key = std::make_pair(hi, tid);
+                auto it = advanced_cache.find(key);
+                if (it != advanced_cache.end()) return it->second;
+                Hypothesis cand = cur_t[hi];
+                float hw_delta = 0.0f;
+                if (use_hw) {
+                    cand.hw_state = hotwords_.step(cand.hw_state, tid, cand.hw_pending, hw_delta);
+                }
+                advance_hypothesis(cand, tid, global_frame_ + t, tok_lp);
+                return advanced_cache.emplace(key, std::move(cand)).first->second;
+            };
 
-                Hypothesis cand = hyp;
-                if (tid == cfg.blank_id) {
-                    cand.log_prob += tok_lp + (tdt ? best_blank_lp : 0.0f);
-                    // Only let TDT blank skip multiple frames when blank is the argmax on this
-                    // frame; a runner-up blank must advance by 1 frame so it cannot jump over
-                    // active speech frames while paying only a single-frame log-prob penalty.
-                    cand.skip_frames = (tdt && blank_is_top) ? std::max(0, best_blank_step - 1) : 0;
+            for (const TransitionCand & tc : advance_cands) {
+                Hypothesis cand;
+                if (tc.tid == cfg.blank_id) {
+                    cand = cur_t[tc.hyp_idx];
+                    cand.log_prob = tc.total_score;
+                    cand.skip_frames = std::max(0, tc.step - 1);
                 } else {
-                    float hw_delta = 0.0f;
-                    if (use_hw) {
-                        cand.hw_state = hotwords_.step(cand.hw_state, tid, cand.hw_pending, hw_delta);
-                    }
-                    cand.log_prob += tok_lp + hw_delta + (tdt ? best_dur_lp : 0.0f);
-                    advance_hypothesis(cand, tid, global_frame_ + t, tok_lp);
-                    cand.skip_frames = (tdt && ci == 0) ? std::max(0, best_dur_step - 1) : 0;
+                    cand = make_advanced(tc.hyp_idx, tc.tid, tc.tok_lp);
+                    cand.log_prob = tc.total_score;
+                    cand.skip_frames = std::max(0, tc.step - 1);
                 }
-                insert_or_merge(std::move(cand));
+                insert_next(std::move(cand));
+            }
+
+            if (!same_frame_cands.empty()) {
+                // Only expand d==0 transitions that can still compete with the top-B advancing hypotheses.
+                if ((int) next_map.size() >= B) {
+                    std::vector<float> scores;
+                    scores.reserve(next_map.size());
+                    for (const auto & kv : next_map) scores.push_back(kv.second.log_prob);
+                    std::nth_element(scores.begin(), scores.begin() + (B - 1), scores.end(), std::greater<float>());
+                    worst_kept_adv = scores[(size_t) (B - 1)];
+                }
+                std::sort(same_frame_cands.begin(), same_frame_cands.end(), cmp_cand);
+                std::map<std::vector<int32_t>, Hypothesis> next_same;
+                for (const TransitionCand & tc : same_frame_cands) {
+                    if (tc.total_score < worst_kept_adv && (int) next_map.size() >= B) break;
+                    if ((int) next_same.size() >= B) break;
+                    Hypothesis cand = make_advanced(tc.hyp_idx, tc.tid, tc.tok_lp);
+                    cand.log_prob = tc.total_score;
+                    cand.skip_frames = 0;
+                    auto it = next_same.find(cand.tokens);
+                    if (it == next_same.end()) {
+                        next_same.emplace(cand.tokens, std::move(cand));
+                    } else {
+                        const float merged = log_add_exp(it->second.log_prob, cand.log_prob);
+                        if (cand.log_prob > it->second.log_prob) {
+                            it->second = std::move(cand);
+                        }
+                        it->second.log_prob = merged;
+                    }
+                }
+                cur_t.clear();
+                cur_t.reserve(next_same.size());
+                for (auto & kv : next_same) cur_t.push_back(std::move(kv.second));
+                std::sort(cur_t.begin(), cur_t.end(),
+                          [](const Hypothesis & a, const Hypothesis & b) { return a.log_prob > b.log_prob; });
+            } else {
+                cur_t.clear();
             }
         }
 
@@ -763,9 +918,10 @@ void TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
             hyps_.resize((size_t) B);
         }
     }
+    return true;
 }
 
-void TransducerDecoder::extract_result(Result & out) const {
+void TransducerDecoder::extract_result(Result & out, bool finalized) const {
     const auto & cfg = model_.config();
     out.language = cfg.lang_codes[(size_t) lang_id_];
     out.encoder_frames = global_frame_;
@@ -775,7 +931,18 @@ void TransducerDecoder::extract_result(Result & out) const {
         out.text.clear();
         return;
     }
-    const Hypothesis & best = hyps_[0];
+    const Hypothesis * best_ptr = &hyps_[0];
+    if (finalized && !hotwords_.empty() && hyps_.size() > 1) {
+        float best_eff = best_ptr->log_prob - best_ptr->hw_pending;
+        for (size_t i = 1; i < hyps_.size(); ++i) {
+            const float eff = hyps_[i].log_prob - hyps_[i].hw_pending;
+            if (eff > best_eff) {
+                best_eff = eff;
+                best_ptr = &hyps_[i];
+            }
+        }
+    }
+    const Hypothesis & best = *best_ptr;
     out.tokens.reserve(best.tokens.size());
     double lp_sum = 0.0;
     int lp_count = 0;

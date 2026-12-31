@@ -16,6 +16,35 @@ using namespace parakeet::tinyasr;
 
 namespace {
 
+struct EnvGuard {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+
+    explicit EnvGuard(const char * k) : key(k) {
+        if (const char * v = std::getenv(k)) {
+            had_old = true;
+            old_val = v;
+        }
+    }
+    void set(const char * val) const {
+#if defined(_WIN32)
+        _putenv_s(key.c_str(), val ? val : "");
+#else
+        if (val) ::setenv(key.c_str(), val, 1);
+        else ::unsetenv(key.c_str());
+#endif
+    }
+    ~EnvGuard() {
+#if defined(_WIN32)
+        _putenv_s(key.c_str(), had_old ? old_val.c_str() : "");
+#else
+        if (had_old) ::setenv(key.c_str(), old_val.c_str(), 1);
+        else ::unsetenv(key.c_str());
+#endif
+    }
+};
+
 void require(bool cond, const std::string & msg) {
     if (!cond) throw std::runtime_error(msg);
 }
@@ -76,7 +105,8 @@ void test_arch_fit(const std::string & label, const std::string & model_path,
     require(long_fit.host_bytes > short_fit.host_bytes,
             label + ": longer offline audio should increase host bytes");
 
-    // Streaming mode bounds encoder compute to fixed chunk size even for long audio.
+    // Streaming mode bounds encoder compute to fixed chunk size even for long audio,
+    // and higher beam size increases projected host memory.
     TranscribeRequest stream_req = req;
     stream_req.streaming_chunks = true;
     const FitResult stream_short = project(model_path, 2.0, stream_req);
@@ -87,6 +117,19 @@ void test_arch_fit(const std::string & label, const std::string & model_path,
             label + ": streaming encoder compute must stay bounded by chunk size");
     require(stream_long.host_bytes > stream_short.host_bytes,
             label + ": streaming host bytes should scale with audio length");
+
+    TranscribeRequest stream_beam8 = stream_req;
+    stream_beam8.beam_size = 8;
+    const FitResult stream_b8 = project(model_path, 12.0, stream_beam8);
+    check_projection(stream_b8);
+    require(stream_b8.host_bytes > stream_long.host_bytes,
+            label + ": larger beam_size should increase projected host memory");
+
+    // 1-hour (3600 s) offline fit must complete with shape-only measurement (no huge host alloc).
+    const FitResult hour_fit = project(model_path, 3600.0, req);
+    check_projection(hour_fit);
+    require(hour_fit.device.encoder_compute_bytes > long_fit.device.encoder_compute_bytes,
+            label + ": 1-hour offline encoder compute should exceed 12 s");
 
     // Saturated margin must never overflow into a false Fits verdict.
     const FitResult huge_margin = project(model_path, 2.0, req, std::numeric_limits<uint64_t>::max());
@@ -134,22 +177,30 @@ void test_invalid_inputs(const std::string & model_path, const std::string & tmp
         const FitResult r = project(model_path, 2.0, bad_lang);
         require(r.status == FitStatus::Error && r.reason == "invalid-arguments", "unknown language");
     }
-    // Core ML fit contract (QVAC-28901): never report a ggml-only verdict as safe
-    // when Core ML is active; return no-backend-device without PARAKEET_USE_COREML.
+    // Core ML fit contract (QVAC-28901): test all Core ML aliases both active and disabled.
     {
-        Options cm_opts;
-        cm_opts.model_path = model_path;
-        cm_opts.backend = "coreml";
-        cm_opts.n_threads = 2;
-        const FitResult r = fit_params(cm_opts, {}, 2.0, 0);
-        require(r.status == FitStatus::Error, "coreml fit must return Error when Core ML is active/absent");
+        EnvGuard guard("PARAKEET_COREML_DISABLE");
+        for (const char * alias : { "coreml", "ane", "npu", "neural_engine" }) {
+            guard.set(nullptr);
+            Options cm_opts;
+            cm_opts.model_path = model_path;
+            cm_opts.backend = alias;
+            cm_opts.n_threads = 2;
+            const FitResult r = fit_params(cm_opts, {}, 2.0, 0);
+            require(r.status == FitStatus::Error,
+                    std::string(alias) + ": coreml fit must return Error when Core ML is active/absent");
 #ifdef PARAKEET_USE_COREML
-        require(r.reason == "coreml-memory-estimate-unavailable",
-                "expected coreml-memory-estimate-unavailable, got " + r.reason);
+            require(r.reason == "coreml-memory-estimate-unavailable",
+                    std::string(alias) + ": expected coreml-memory-estimate-unavailable, got " + r.reason);
 #else
-        require(r.reason == "no-backend-device",
-                "expected no-backend-device without PARAKEET_USE_COREML, got " + r.reason);
+            require(r.reason == "no-backend-device",
+                    std::string(alias) + ": expected no-backend-device without PARAKEET_USE_COREML, got " + r.reason);
 #endif
+            guard.set("1");
+            const FitResult r_dis = fit_params(cm_opts, {}, 2.0, 0);
+            require(r_dis.status != FitStatus::Error,
+                    std::string(alias) + ": PARAKEET_COREML_DISABLE=1 should fall back cleanly, got " + r_dis.reason);
+        }
     }
     // Missing model file
     {

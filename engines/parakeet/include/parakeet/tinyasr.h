@@ -32,7 +32,8 @@ struct Options {
     std::string backend = "auto";
     // Optional directory for caching compiled Core ML `.mlmodelc` bundles when
     // using the Apple Neural Engine ("coreml" / "ane" / "npu"). When empty,
-    // caches beside `model_path`.
+    // falls back to `QVAC_COREML_CACHE_DIR` or (if writable) `model_path`'s
+    // parent directory.
     std::string coreml_cache_dir;
     // When false (default) and no cached `.mlmodelc` exists yet, Core ML compiles
     // on a background thread while GGML serves immediate takes. When true (or when
@@ -92,13 +93,16 @@ public:
 
     // Feed 16 kHz mono float32 PCM samples in [-1, 1]. Complete causal encoder
     // chunks are encoded and decoded incrementally as audio arrives.
+    // Throws if the stream was finalized or failed until `reset()` is called.
     void accept_waveform(const float * pcm, size_t samples, int sample_rate);
 
-    // Current hypothesis without finalizing the stream.
+    // Current hypothesis without finalizing the stream. Thread-safe with
+    // concurrent `accept_waveform()` calls on the same Stream.
     Result partial() const;
 
-    // Flush trailing frames (plus optional right-context silence padding) and
-    // return the final transcript.
+    // Flush trailing frames (plus optional right-context silence padding in
+    // [0, 30] seconds) and return the final transcript. Calling `finalize()`
+    // again on an already-finalized stream returns the cached final Result.
     Result finalize(float tail_silence_s = 0.64f);
 
     // Clear streaming state and begin a new utterance (optionally changing language).
@@ -137,7 +141,7 @@ public:
 private:
     friend class Stream;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace parakeet::tinyasr

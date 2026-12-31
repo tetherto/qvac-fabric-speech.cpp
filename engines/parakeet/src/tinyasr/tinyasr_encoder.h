@@ -95,7 +95,9 @@ struct EncoderStreamState {
 uint64_t stream_state_host_bytes(const TinyAsrModel & model);
 
 EncoderMemory zipformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size = -1);
+EncoderMemory zipformer_measure_streaming_encoder(const TinyAsrModel & model);
 EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size = -1);
+EncoderMemory zapformer_measure_streaming_encoder(const TinyAsrModel & model);
 
 // Offline full-context encoder forward (Zipformer2 or Zapformer).
 // fbank: row-major [n_frames, 80] (n_frames >= 9).
@@ -107,7 +109,8 @@ std::vector<float> zipformer_encode_offline(const TinyAsrModel & model,
                                             int lang_id,
                                             int & out_frames,
                                             int chunk_size = -1,
-                                            const std::atomic<bool> * cancel = nullptr);
+                                            const std::atomic<uint64_t> * cancel_gen = nullptr,
+                                            uint64_t start_gen = 0);
 
 std::vector<float> zipformer_encode_chunk(const TinyAsrModel & model,
                                           const float * fbank_chunk,
@@ -123,7 +126,8 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
                                             int lang_id,
                                             int & out_frames,
                                             int chunk_size = -1,
-                                            const std::atomic<bool> * cancel = nullptr);
+                                            const std::atomic<uint64_t> * cancel_gen = nullptr,
+                                            uint64_t start_gen = 0);
 
 std::vector<float> zapformer_encode_chunk(const TinyAsrModel & model,
                                           const float * fbank_chunk,

@@ -52,23 +52,35 @@ public:
                                   const std::string & model_path,
                                   const std::string & cache_dir);
 
+    // Atomically move an unusable/corrupt compiled bundle to a sibling quarantine
+    // path so readers holding an open bundle are never disrupted.
+    static void quarantine_bundle(const std::string & bundle_path);
+
     // Ensure a compiled `.mlmodelc` exists in `cache_dir` (generating and
-    // compiling on-device via CoreML.framework on a cache miss). Returns the
-    // compiled bundle path on success, or an empty string with `err_out` set.
+    // compiling on-device via CoreML.framework on a cache miss). Uses a per-key
+    // flock and atomic first-writer-wins publication. Returns the compiled bundle
+    // path on success, or an empty string with `err_out` / `would_block_out` set.
     static std::string prepare_compiled_bundle(const TinyAsrModel & model,
                                                const std::string & model_path,
                                                const std::string & cache_dir,
                                                bool * cache_hit_out = nullptr,
                                                double * compile_ms_out = nullptr,
-                                               std::string * err_out = nullptr);
+                                               std::string * err_out = nullptr,
+                                               bool * would_block_out = nullptr,
+                                               bool * deterministic_err_out = nullptr,
+                                               void (*on_compile_start)(void *) = nullptr,
+                                               bool (*abandoned_fn)(void *) = nullptr,
+                                               void * cb_ctx = nullptr);
 
     // Load a compiled `.mlmodelc` bundle with explicit compute units (never
-    // reads environment variables).
+    // reads environment variables) and optional geometry validation
+    // (`{arch, chunk_frames, n_mels, encoder_out_dim}`).
     static std::unique_ptr<TinyAsrCoremlEncoder> load_compiled_bundle(const std::string & bundle_path,
                                                                       CoremlUnits units,
                                                                       bool cache_hit = true,
                                                                       double compile_ms = 0.0,
-                                                                      std::string * err_out = nullptr);
+                                                                      std::string * err_out = nullptr,
+                                                                      const std::vector<int64_t> & expected_geometry = {});
 
     // Convenience helper: prepare (or hit cache) and load with units resolved
     // from PARAKEET_COREML_COMPUTE_UNITS (default cpu_and_ane).

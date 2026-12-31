@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Dump PyTorch reference fixtures for `test-tinyasr-parity`.
 
-Runs the Apache-2.0 PyTorch model from `TelegramMessenger/TinyASR` (`train/`)
-on a 16 kHz mono WAV file and writes:
+Runs the Apache-2.0 PyTorch model from `TelegramMessenger/TinyASR` (`train/`,
+supporting both upstream `train/zipformer_v9a` / `train/zapformer_v10` and
+flat `zipformer` / `zapformer` layouts) on a 16 kHz mono WAV file and writes:
   - fbank.f32        raw float32 [T_fbank, 80] Lhotse/Kaldi log-mel features
   - encoder_out.f32  raw float32 [T_enc, D_enc] encoder output
   - meta.txt         T_fbank / T_enc / D_enc / lang_id / chunk_size
@@ -19,11 +20,14 @@ Example:
 from __future__ import annotations
 
 import argparse
+import importlib
+import inspect
 import json
 import shutil
 import sys
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -41,6 +45,73 @@ def load_wav_mono_f32(path: Path) -> tuple[np.ndarray, int]:
     if ch > 1:
         pcm = pcm.reshape(-1, ch).mean(axis=1)
     return pcm, sr
+
+
+def _resolve_arch(cfg: dict, sd: dict[str, torch.Tensor]) -> str:
+    raw = str(cfg.get("architecture") or cfg.get("arch") or cfg.get("text_config", {}).get("arch") or "").lower()
+    if raw in ("zipformer", "zapformer"):
+        return raw
+    if "encoder.encoders.0.proj.weight" in sd or cfg.get("runtime_config", {}).get("arch", 0) == 1:
+        return "zapformer"
+    return "zipformer"
+
+
+def _load_model_builder(train_dir: Path, arch: str):
+    candidates = (
+        ["zipformer_v9a", "zipformer"]
+        if arch == "zipformer"
+        else ["zapformer_v10", "zapformer"]
+    )
+    tried: list[str] = []
+    for sub in candidates:
+        sub_dir = train_dir / sub
+        if sub_dir.is_dir():
+            sys.path.insert(0, str(sub_dir))
+            for mod_name in ("train", "model"):
+                if (sub_dir / f"{mod_name}.py").is_file():
+                    mod = importlib.import_module(mod_name)
+                    if hasattr(mod, "get_model"):
+                        return mod.get_model
+                    tried.append(f"{sub}/{mod_name}.py (no get_model)")
+        try:
+            mod = importlib.import_module(f"{sub}.model")
+            if hasattr(mod, "get_model"):
+                return mod.get_model
+        except ImportError:
+            tried.append(f"{sub}.model")
+    raise SystemExit(
+        f"cannot locate get_model() for arch={arch!r} under {train_dir}; tried {', '.join(tried)}"
+    )
+
+
+def _build_params_namespace(cfg: dict, arch: str, chunk_size: int) -> SimpleNamespace:
+    rcfg = cfg.get("runtime_config", {})
+    n_stacks = int(rcfg.get("n_stacks", 6 if arch == "zipformer" else 4))
+    stack_list = lambda key, default=0: ",".join(
+        str(rcfg.get(f"{key}.{s}", default)) for s in range(n_stacks)
+    )
+    return SimpleNamespace(
+        vocab_size=int(rcfg.get("vocab", 0)),
+        blank_id=int(rcfg.get("blank", 0)),
+        context_size=int(rcfg.get("context", 2)),
+        decoder_dim=int(rcfg.get("decoder_dim", 512)),
+        joiner_dim=int(rcfg.get("joiner_dim", 512)),
+        feature_dim=80,
+        causal=True,
+        chunk_size=str(chunk_size) if chunk_size > 0 else "-1",
+        left_context_frames=str(rcfg.get("left_context", 128)),
+        num_encoder_layers=stack_list("num_encoder_layers", 2),
+        downsampling_factor=stack_list("downsampling_factor", 1),
+        encoder_dim=stack_list("encoder_dim", 256),
+        feedforward_dim=stack_list("feedforward_dim", 512),
+        num_heads=stack_list("num_heads", 4),
+        query_head_dim=stack_list("query_head_dim", 32),
+        value_head_dim=stack_list("value_head_dim", 12),
+        pos_head_dim=stack_list("pos_head_dim", 4),
+        pos_dim=int(rcfg.get("pos_dim", 48)),
+        cnn_module_kernel=stack_list("cnn_module_kernel", 31),
+        n_langs=int(rcfg.get("n_langs", 1)),
+    )
 
 
 def main() -> int:
@@ -79,17 +150,14 @@ def main() -> int:
     fb = Fbank(FbankConfig(num_mel_bins=80))
     feats = fb.extract(pcm, sampling_rate=16000).astype(np.float32)
 
-    arch = cfg.get("arch", "zipformer")
     sd = load_file(str(st_path), device="cpu")
+    arch = _resolve_arch(cfg, sd)
+    get_model = _load_model_builder(train_dir, arch)
 
-    if arch == "zipformer":
-        from zipformer.model import get_model  # type: ignore
-    elif arch == "zapformer":
-        from zapformer.model import get_model  # type: ignore
-    else:
-        raise SystemExit(f"unsupported arch: {arch}")
-
-    model = get_model(cfg)
+    try:
+        model = get_model(cfg)
+    except (TypeError, AttributeError, KeyError):
+        model = get_model(_build_params_namespace(cfg, arch, args.chunk_size))
     model.load_state_dict(sd, strict=True)
     model.eval()
 
@@ -97,14 +165,15 @@ def main() -> int:
         x = torch.from_numpy(feats).unsqueeze(0)
         x_lens = torch.tensor([feats.shape[0]], dtype=torch.long)
         lang_ids = torch.tensor([args.lang], dtype=torch.long)
-        if arch == "zipformer":
-            enc_out, enc_lens = model.forward_encoder(
-                x, x_lens, lang_ids=lang_ids, chunk_size=args.chunk_size
-            )
-        else:
-            enc_out, enc_lens = model.forward_encoder(
-                x, x_lens, lang_ids=lang_ids, chunk_size=args.chunk_size
-            )
+        sig = inspect.signature(model.forward_encoder)
+        kwargs: dict = {}
+        if "lang_ids" in sig.parameters:
+            kwargs["lang_ids"] = lang_ids
+        elif hasattr(model, "_v5_lang"):
+            model._v5_lang = lang_ids
+        if "chunk_size" in sig.parameters:
+            kwargs["chunk_size"] = args.chunk_size
+        enc_out, enc_lens = model.forward_encoder(x, x_lens, **kwargs)
         enc_np = enc_out[0, : int(enc_lens[0])].contiguous().cpu().numpy().astype(np.float32)
 
     args.out.mkdir(parents=True, exist_ok=True)
